@@ -40,11 +40,14 @@ def extract_stat_features(image: np.ndarray) -> np.ndarray:
     """
     Statistical feature extraction on non-zero region of interest (ROI).
     Returns a 15-dimensional vector.
+
+    All features are float64, like the DVC-tracked data/features the models were
+    trained on: casting to float32 moves values by ~1e-6, enough to flip tree splits.
     """
     pixels = image[image > 0]
 
     if len(pixels) == 0:
-        return np.zeros(15, dtype=np.float32)
+        return np.zeros(15, dtype=np.float64)
 
     grad_x = cv2.Sobel(image.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
     grad_y = cv2.Sobel(image.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
@@ -69,7 +72,7 @@ def extract_stat_features(image: np.ndarray) -> np.ndarray:
             grad_pixels.mean(),
             grad_pixels.std(),
         ],
-        dtype=np.float32,
+        dtype=np.float64,
     )
 
     return features
@@ -90,10 +93,10 @@ def extract_lbp_features(
     n_bins = n_points + 2
 
     if len(lbp_pixels) == 0:
-        return np.zeros(n_bins, dtype=np.float32)
+        return np.zeros(n_bins, dtype=np.float64)
 
     hist, _ = np.histogram(lbp_pixels, bins=n_bins, range=(0, n_bins), density=True)
-    return hist.astype(np.float32)
+    return hist.astype(np.float64)
 
 
 def extract_hog_features(
@@ -119,7 +122,7 @@ def extract_hog_features(
         visualize=False,
         feature_vector=True,
     )
-    return features.astype(np.float32)
+    return features.astype(np.float64)
 
 
 def extract_features_from_images(
@@ -127,6 +130,7 @@ def extract_features_from_images(
     split_name: str,
     lbp_config: dict[str, Any],
     hog_config: dict[str, Any],
+    show_progress: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Extracts stats, LBP, and HOG arrays from a sequence of images.
@@ -144,7 +148,7 @@ def extract_features_from_images(
     cells_per_block = tuple(hog_config.get("cells_per_block", [2, 2]))
     block_norm = hog_config.get("block_norm", "L2-Hys")
 
-    for img in tqdm(images, desc=f"Extracting {split_name} features"):
+    for img in tqdm(images, desc=f"Extracting {split_name} features", disable=not show_progress):
         all_stats.append(extract_stat_features(img))
         all_lbp.append(extract_lbp_features(img, radius=radius, method=method))
         all_hog.append(
