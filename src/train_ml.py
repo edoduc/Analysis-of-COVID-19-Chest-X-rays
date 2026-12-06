@@ -113,6 +113,15 @@ def build_pipeline(
     return Pipeline(steps)
 
 
+def predict_labels(pipeline: Pipeline, x: np.ndarray) -> np.ndarray:
+    """
+    Class = argmax of predict_proba, exactly what the served pyfunc returns.
+    Not pipeline.predict(): for SVC(probability=True), predict() uses the decision
+    function and can disagree with the calibrated probabilities on borderline images.
+    """
+    return pipeline.classes_[np.argmax(pipeline.predict_proba(x), axis=1)]
+
+
 def train(
     model_name: str = "rf",
     features: Sequence[str] = ("stats", "hog"),
@@ -179,8 +188,8 @@ def train(
         logger.info("Training completed.")
 
         # Validation drives model selection; test stays a final, untouched number.
-        val_metrics = compute_metrics(y_val, pipeline.predict(x_val), prefix="val")
-        y_pred = pipeline.predict(x_test)
+        val_metrics = compute_metrics(y_val, predict_labels(pipeline, x_val), prefix="val")
+        y_pred = predict_labels(pipeline, x_test)
         metrics = compute_metrics(y_test, y_pred)
         mlflow.log_metrics({**val_metrics, **metrics})
         logger.info("Validation metrics: %s", {k: round(v, 4) for k, v in val_metrics.items()})
