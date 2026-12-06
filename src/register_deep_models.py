@@ -7,7 +7,9 @@ For each model, ONE run contains:
   - params + tags (git commit, split manifest / processed data DVC md5, preprocessing, ...)
   - the evaluation dataset (mlflow.log_input) -> same "covid_xray_test" digest as ML runs
   - test_* metrics (sklearn), classification report and confusion matrix
-  - the PyTorch model, registered in the Model Registry
+  - serving_test_* metrics: the packaged model on the raw images, without lung mask
+  - the model packaged as a pyfunc (src/serving), registered as a version of
+    'covid_xray_classifier' with the alias 'candidate'
 
 Predictions are cached on disk, so a failure after inference never costs
 another full pass over the test set.
@@ -18,7 +20,6 @@ Usage:
 
 from __future__ import annotations
 
-import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -26,17 +27,16 @@ from typing import Any
 
 from dotenv import load_dotenv
 import mlflow
-import mlflow.pytorch
-from mlflow.models import infer_signature
 import numpy as np
 from sklearn.metrics import classification_report
-import torch
 
 from src.config import DEFAULT_CLASSES, PROJECT_ROOT, REPORTS_DIR
 from src.data_loader import DatasetLoader
 from src.evaluate import compute_metrics, evaluate_deep_model, log_test_dataset, plot_confusion_matrix
 from src.logger import get_logger
-from src.models.architectures import build_model
+from src.models.checkpoint import read_checkpoint
+from src.serving.pyfunc_models import CONTRACT_VERSION, XrayDeepModel
+from src.serving.registry import REGISTERED_MODEL, file_sha256, find_version, log_and_register
 
 load_dotenv()
 logger = get_logger(__name__)
@@ -44,8 +44,6 @@ logger = get_logger(__name__)
 IMG_SIZE = 224
 EXPERIMENT_NAME = "Deep_Model_Registry"
 CACHE_DIR = REPORTS_DIR / "cache"
-# Part of the idempotency key: bump it to force re-registration in a new format.
-SERIALIZATION_FORMAT = "pickle"
 
 # None = use the GPU if available, otherwise CPU. Set to "cpu" to force CPU.
 INFERENCE_DEVICE: str | None = None
@@ -78,14 +76,6 @@ COLAB_METRIC_KEYS = ("val_acc", "val_loss", "val_f1_macro", "train_acc", "train_
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def sha256_of(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def get_git_commit() -> str:
     try:
         return subprocess.check_output(
@@ -95,69 +85,34 @@ def get_git_commit() -> str:
         return "unknown"
 
 
-def check_checkpoint_lineage(checkpoint_path: Path, split_md5: str) -> None:
+def check_checkpoint_lineage(checkpoint: Any, name: str, split_md5: str) -> None:
     """
     Refuse a checkpoint whose recorded training split is not the current splits.csv.
     Older checkpoints without the key (ResNet) are accepted.
     """
-    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if not isinstance(raw, dict):
+    if not isinstance(checkpoint, dict):
         return
-    trained_on = raw.get("split_manifest_md5")
+    trained_on = checkpoint.get("split_manifest_md5")
     if trained_on is not None and trained_on != split_md5:
         raise ValueError(
-            f"{checkpoint_path.name} was trained on splits.csv md5 {trained_on}, "
+            f"{name} was trained on splits.csv md5 {trained_on}, "
             f"but the current split is {split_md5}: its test metrics would be leaked."
         )
-    classes = raw.get("classes")
+    classes = checkpoint.get("classes")
     if classes is not None and list(classes) != list(DEFAULT_CLASSES):
-        raise ValueError(f"{checkpoint_path.name} class order {classes} != {DEFAULT_CLASSES}")
+        raise ValueError(f"{name} class order {classes} != {DEFAULT_CLASSES}")
 
 
-def load_model_instance(
-    arch: str, checkpoint_path: Path, state_dict_key: str | None
-) -> tuple[torch.nn.Module, dict[str, float]]:
-    """Load weights on CPU; also return any numeric training metrics in the checkpoint."""
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
-
-    model = build_model(arch, num_classes=len(DEFAULT_CLASSES))
-    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-
-    state_dict = raw[state_dict_key] if state_dict_key else raw
-    # Colab DataParallel checkpoints prefix keys with "module."
-    state_dict = {k.removeprefix("module."): v for k, v in state_dict.items()}
-    model.load_state_dict(state_dict)
-    model.eval()
-
-    colab_metrics: dict[str, float] = {}
-    if state_dict_key and isinstance(raw, dict):
+def colab_metrics(checkpoint: Any) -> dict[str, float]:
+    """Numeric training-time metrics stored in a Colab checkpoint dict."""
+    metrics: dict[str, float] = {}
+    if isinstance(checkpoint, dict):
         for k in COLAB_METRIC_KEYS:
-            if k in raw:
-                try:
-                    colab_metrics[f"colab_{k}"] = float(raw[k])
-                except (TypeError, ValueError):
-                    pass
-
-    logger.info("Loaded '%s' weights from %s", arch, checkpoint_path.name)
-    return model, colab_metrics
-
-
-def already_registered(
-    client: mlflow.MlflowClient, model_name: str, ckpt_sha: str, split_md5: str
-) -> bool:
-    """
-    Idempotency: skip if a version exists for the same checkpoint, evaluated on
-    the same split manifest, saved in the same serialization format.
-    These are MODEL VERSION tags (not run tags), set atomically at registration.
-    """
-    versions = client.search_model_versions(f"name='{model_name}'")
-    return any(
-        v.tags.get("checkpoint_sha256") == ckpt_sha
-        and v.tags.get("split_manifest_md5") == split_md5
-        and v.tags.get("serialization_format") == SERIALIZATION_FORMAT
-        for v in versions
-    )
+            try:
+                metrics[f"colab_{k}"] = float(checkpoint[k])
+            except (KeyError, TypeError, ValueError):
+                pass
+    return metrics
 
 
 def get_predictions(
@@ -173,6 +128,7 @@ def get_predictions(
     y_true, y_pred, _ = evaluate_deep_model(
         model_cfg["checkpoint"],
         arch=model_cfg["arch"],
+        img_size=(IMG_SIZE, IMG_SIZE),
         device_name=INFERENCE_DEVICE,
         loader=loader,
     )
@@ -194,33 +150,32 @@ def register_model_to_mlflow(
 ) -> None:
     model_name = model_cfg["name"]
     ckpt: Path = model_cfg["checkpoint"]
-    ckpt_sha = sha256_of(ckpt)
+    if not ckpt.exists():
+        raise FileNotFoundError(f"Checkpoint not found at: {ckpt}")
+    ckpt_sha = file_sha256(ckpt)
     split_md5 = fingerprint["split_manifest_md5"]
 
-    if already_registered(client, model_name, ckpt_sha, split_md5):
-        logger.info("%s: this checkpoint is already registered, skipping.", model_name)
+    # Idempotency key: same weights, same split, same packaging contract.
+    key_tags = {
+        "artifact_sha256": ckpt_sha,
+        "split_manifest_md5": split_md5,
+        "contract_version": CONTRACT_VERSION,
+    }
+    existing = find_version(client, key_tags)
+    if existing:
+        logger.info("%s: already registered as %s v%s, skipping.", model_name, REGISTERED_MODEL, existing.version)
         return
-    check_checkpoint_lineage(ckpt, split_md5)
 
+    checkpoint = read_checkpoint(ckpt)
+    check_checkpoint_lineage(checkpoint, ckpt.name, split_md5)
     logger.info("Registering model: %s", model_name)
 
     # 1. Predictions on the frozen test split (cached)
     y_true, y_pred = get_predictions(model_cfg, ckpt_sha, split_md5, loader)
 
-    # 2. Model + signature
-    model, colab_metrics = load_model_instance(
-        model_cfg["arch"], ckpt, model_cfg["state_dict_key"]
-    )
-    input_example = np.zeros((1, 3, IMG_SIZE, IMG_SIZE), dtype=np.float32)
-    with torch.no_grad():
-        output_example = model(torch.from_numpy(input_example)).numpy()
-    signature = infer_signature(input_example, output_example)
-
-    # Tags shared by the run and the model version. The version tags are the
-    # idempotency key read by already_registered().
     lineage_tags = {
-        "checkpoint_sha256": ckpt_sha,
-        "serialization_format": SERIALIZATION_FORMAT,
+        "model_family": model_cfg["arch"],
+        "artifact_sha256": ckpt_sha,
         **fingerprint,
     }
 
@@ -239,15 +194,14 @@ def register_model_to_mlflow(
         )
         mlflow.log_params(
             {
-                "arch": model_cfg["arch"],
+                # arch, img_size and classes are logged from the pyfunc model_config
                 "num_classes": len(DEFAULT_CLASSES),
-                "classes": ",".join(DEFAULT_CLASSES),
-                "img_size": IMG_SIZE,
                 "checkpoint_file": ckpt.name,
             }
         )
-        if colab_metrics:
-            mlflow.log_metrics(colab_metrics)  # training-time numbers, kept separate
+        training_metrics = colab_metrics(checkpoint)
+        if training_metrics:
+            mlflow.log_metrics(training_metrics)  # training-time numbers, kept separate
 
         logger.info("Logging evaluation dataset...")
         log_test_dataset(loader, fingerprint)
@@ -268,28 +222,21 @@ def register_model_to_mlflow(
         plot_confusion_matrix(y_true, y_pred, list(DEFAULT_CLASSES), cm_path)
         mlflow.log_artifact(str(cm_path), artifact_path="evaluation")
 
-        logger.info("Uploading model (this can take a minute)...")
-        model_info = mlflow.pytorch.log_model(
-            pytorch_model=model,
-            name="model",  # artifact_path="model" on MLflow 2.x
-            signature=signature,
-            input_example=input_example,
-            serialization_format=SERIALIZATION_FORMAT,
+        log_and_register(
+            python_model=XrayDeepModel(),
+            artifacts={"weights": str(ckpt)},
+            model_config={
+                "arch": model_cfg["arch"],
+                "img_size": [IMG_SIZE, IMG_SIZE],
+                "classes": list(DEFAULT_CLASSES),
+                "state_dict_key": model_cfg["state_dict_key"],
+            },
+            expected_test_pred=y_pred,
+            lineage_tags=lineage_tags,
+            description=f"{model_cfg['description']} Imported from {ckpt.name}.",
+            loader=loader,
+            client=client,
         )
-
-    # Register separately so the version is created WITH its tags in one call:
-    # a crash can no longer leave an untagged version that defeats idempotency.
-    logger.info("Registering model version...")
-    model_version = mlflow.register_model(
-        model_info.model_uri, model_name, tags=lineage_tags
-    )
-    version = model_version.version
-    client.update_registered_model(model_name, description=model_cfg["description"])
-    client.update_model_version(
-        model_name, version, description=f"Imported from {ckpt.name}"
-    )
-    client.set_registered_model_alias(model_name, "candidate", version)
-    logger.info("Registered %s version %s (alias 'candidate')", model_name, version)
 
 
 def main() -> None:
