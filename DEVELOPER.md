@@ -60,6 +60,12 @@ python src/train_ml.py --model svm --features stats lbp hog
 python src/train_ml.py --model xgb --features stats hog
 ```
 
+Chaque run journalise `val_*` (split `validation`) et `test_*` (split `test`). Si
+`val_f1_macro` atteint le seuil (`registration.min_val_f1_macro` dans `config.json`,
+0.75 par défaut, ou `--min-val-f1`), le modèle est enregistré dans MLflow avec son
+extraction de caractéristiques (voir section 5). Une recette déjà enregistrée
+(même modèle, mêmes hyperparamètres, mêmes features, mêmes données) n'est pas dupliquée.
+
 ### Étape 5 : Exécuter l'étude d'ablation globale
 Pour lancer l'entraînement complet de toutes les combinaisons possibles de caractéristiques et de modèles et les enregistrer dans MLflow :
 ```bash
@@ -133,3 +139,44 @@ Enregistrez la traçabilité dans le checkpoint, à côté de `model_state_dict`
 un checkpoint dont `split_manifest_md5` ne correspond pas au `splits.csv` courant.
 
 Dans le dépôt : `DatasetLoader().torch_dataset("train", transform)`.
+
+---
+
+## 5. Modèles servis : registre MLflow et API
+
+Tous les modèles (DL et ML) sont des versions d'un seul modèle enregistré,
+**`covid_xray_classifier`**. Chaque version est un modèle MLflow *pyfunc*
+(`src/serving/pyfunc_models.py`) qui contient toute la chaîne :
+octets de l'image brute → prétraitement du projet (sans masque pulmonaire) →
+transformation ou extraction de caractéristiques du modèle → modèle →
+une probabilité par classe. L'API ne connaît donc aucune architecture.
+
+Avant d'enregistrer une version, `src/serving/registry.py` :
+* recharge le modèle empaqueté et vérifie qu'il redonne exactement les prédictions
+  de test du run (contrôle de parité) ; sinon rien n'est enregistré ;
+* journalise `serving_test_*` : la chaîne complète sur les images **brutes** du split
+  `test`, sans masque, c'est-à-dire ce que l'API verra réellement ;
+* crée la version avec ses tags de traçabilité (`model_family`, `split_manifest_md5`,
+  `artifact_sha256`, `contract_version`, ...) et l'alias `candidate`.
+
+```bash
+# Modèles DL entraînés sur Colab (ResNet-50, CNN)
+uv run src/register_deep_models.py
+
+# Lister les versions, puis choisir celle que l'API sert (choix manuel, sur la validation)
+uv run python -m src.promote_model --list
+uv run python -m src.promote_model --version 3
+
+# Lancer l'API (sert covid_xray_classifier@champion par défaut)
+uv run uvicorn src.api.main:app
+```
+
+Variables d'environnement (`.env`) :
+* `MLFLOW_TRACKING_URI` : serveur MLflow ;
+* `MODEL_URI` (optionnel) : par défaut `models:/covid_xray_classifier@champion` ;
+* `MAX_UPLOAD_MB` (optionnel, 10 par défaut) ;
+* `XRAY_DEVICE` (optionnel) : `cpu` ou `cuda` pour forcer le périphérique d'inférence.
+
+Changer de modèle servi = déplacer l'alias `champion` puis redémarrer l'API.
+Modifier le prétraitement ou le format d'entrée/sortie impose d'incrémenter
+`CONTRACT_VERSION` (`src/serving/pyfunc_models.py`) et de réenregistrer les modèles.
