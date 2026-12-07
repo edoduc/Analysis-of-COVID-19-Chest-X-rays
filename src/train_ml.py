@@ -5,23 +5,30 @@ Training pipeline for classical machine learning models with MLflow tracking and
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import os
 from typing import Any, Sequence
 
 import joblib
 import mlflow
-import mlflow.sklearn
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, f1_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from xgboost import XGBClassifier
 
-from src.config import FEATURES_DIR, MODELS_DIR, PROJECT_ROOT, load_config
+from src.config import DEFAULT_CLASSES, FEATURES_DIR, MODELS_DIR, load_config
+from src.data_loader import DatasetLoader, read_dvc_md5
+from src.evaluate import compute_metrics, log_test_dataset
+from src.feature_extraction_ml import assert_features_match
 from src.logger import get_logger
+from src.serving.pyfunc_models import CONTRACT_VERSION, XrayFeatureModel
+from src.serving.registry import REGISTERED_MODEL, file_sha256, find_version, log_and_register
+
+DEFAULT_MIN_VAL_F1 = 0.75
 
 logger = get_logger(__name__)
 
@@ -106,25 +113,45 @@ def build_pipeline(
     return Pipeline(steps)
 
 
+def predict_labels(pipeline: Pipeline, x: np.ndarray) -> np.ndarray:
+    """
+    Class = argmax of predict_proba, exactly what the served pyfunc returns.
+    Not pipeline.predict(): for SVC(probability=True), predict() uses the decision
+    function and can disagree with the calibrated probabilities on borderline images.
+    """
+    return pipeline.classes_[np.argmax(pipeline.predict_proba(x), axis=1)]
+
+
 def train(
     model_name: str = "rf",
     features: Sequence[str] = ("stats", "hog"),
     exp_name: str = "XRay_Classical_ML",
     use_scaler: bool = True,
     config_path: Path | str | None = None,
+    min_val_f1: float | None = None,
 ) -> None:
     """
-    Full training workflow: data loading -> pipeline fitting -> validation -> artifact logging.
+    Full training workflow: fit on train, score on validation and test, log the run,
+    and register the packaged model if val_f1_macro >= min_val_f1.
     """
     config = load_config(config_path)
     models_config = config.get("models", {})
+    fe_config = config.get("feature_extraction", {})
+    if min_val_f1 is None:
+        min_val_f1 = config.get("registration", {}).get("min_val_f1_macro", DEFAULT_MIN_VAL_F1)
 
     models_dir = MODELS_DIR
     models_dir.mkdir(parents=True, exist_ok=True)
     features_dir = FEATURES_DIR
 
+    # Refuse stale features: they must come from the DVC-committed split manifest.
+    loader = DatasetLoader()
+    fingerprint = loader.fingerprint()
+    assert_features_match(features_dir, loader, ("train", "validation", "test"))
+
     logger.info("Preparing to train %s with features: %s", model_name.upper(), features)
     x_train, y_train = load_and_combine_features(features_dir, "train", features)
+    x_val, y_val = load_and_combine_features(features_dir, "validation", features)
     x_test, y_test = load_and_combine_features(features_dir, "test", features)
 
     logger.info("Training matrix shape: %s", x_train.shape)
@@ -147,6 +174,7 @@ def train(
         mlflow.log_param("features_used", list(features))
         mlflow.log_param("feature_vector_size", x_train.shape[1])
         mlflow.log_param("use_scaler", use_scaler)
+        log_test_dataset(loader, fingerprint)
 
         spec_config = models_config.get(model_name, {})
         for param_name, param_val in spec_config.items():
@@ -159,35 +187,89 @@ def train(
         pipeline.fit(x_train, y_train)
         logger.info("Training completed.")
 
-        logger.info("Predicting on test set...")
-        y_pred = pipeline.predict(x_test)
-        acc = accuracy_score(y_test, y_pred)
-        f1_macro = f1_score(y_test, y_pred, average="macro")
-        f1_weighted = f1_score(y_test, y_pred, average="weighted")
+        # Validation drives model selection; test stays a final, untouched number.
+        val_metrics = compute_metrics(y_val, predict_labels(pipeline, x_val), prefix="val")
+        y_pred = predict_labels(pipeline, x_test)
+        metrics = compute_metrics(y_test, y_pred)
+        mlflow.log_metrics({**val_metrics, **metrics})
+        logger.info("Validation metrics: %s", {k: round(v, 4) for k, v in val_metrics.items()})
+        logger.info("Test metrics: %s", {k: round(v, 4) for k, v in metrics.items()})
 
-        mlflow.log_metric("test_accuracy", acc)
-        mlflow.log_metric("test_f1_macro", f1_macro)
-        mlflow.log_metric("test_f1_weighted", f1_weighted)
-
-        logger.info("Test Accuracy: %.4f", acc)
-        logger.info("Test F1 (Weighted): %.4f", f1_weighted)
-        logger.info("Test F1 (Macro): %.4f", f1_macro)
-
-        # Save pipeline model locally and to MLflow
-        model_filename = f"{model_name}_{'_'.join(features)}.joblib"
-        model_path = models_dir / model_filename
+        model_path = models_dir / f"{model_name}_{'_'.join(features)}.joblib"
         joblib.dump(pipeline, model_path)
-        try:
-            mlflow.sklearn.log_model(
-                sk_model=pipeline,
-                name="pipeline_model",
-                serialization_format="cloudpickle",
-            )
-        except Exception as e:
-            logger.warning("MLflow model logging with cloudpickle: %s", e)
-            mlflow.log_artifact(str(model_path), artifact_path="model_joblib")
-
         logger.info("Model pipeline saved locally to %s", model_path)
+
+        if val_metrics["val_f1_macro"] < min_val_f1:
+            mlflow.set_tag("registered", f"false (val_f1_macro < {min_val_f1})")
+            logger.info("val_f1_macro %.4f < %.2f: not registered.", val_metrics["val_f1_macro"], min_val_f1)
+            return
+
+        register_pipeline(
+            pipeline_path=model_path,
+            model_name=model_name,
+            features=features,
+            spec_config=spec_config,
+            use_scaler=use_scaler,
+            fe_config=fe_config,
+            y_pred=y_pred,
+            loader=loader,
+            fingerprint=fingerprint,
+        )
+
+
+def register_pipeline(
+    *,
+    pipeline_path: Path,
+    model_name: str,
+    features: Sequence[str],
+    spec_config: dict[str, Any],
+    use_scaler: bool,
+    fe_config: dict[str, Any],
+    y_pred: np.ndarray,
+    loader: DatasetLoader,
+    fingerprint: dict[str, str],
+) -> None:
+    """Packages the pipeline with its feature extraction and registers it (inside the active run)."""
+    client = mlflow.MlflowClient()
+    model_config = {
+        "features": list(features),
+        "lbp": fe_config.get("lbp", {}),
+        "hog": fe_config.get("hog", {}),
+        "classes": list(DEFAULT_CLASSES),
+    }
+    # Same model, same features, same data -> same registered version (the
+    # .joblib bytes may differ between two identical trainings).
+    recipe = {"model": model_name, "hyperparams": spec_config, "use_scaler": use_scaler, **model_config}
+    recipe_sha = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    key_tags = {
+        "recipe_sha256": recipe_sha,
+        "split_manifest_md5": fingerprint["split_manifest_md5"],
+        "features_data_md5": read_dvc_md5(FEATURES_DIR) or "unknown",
+        "contract_version": CONTRACT_VERSION,
+    }
+    existing = find_version(client, key_tags)
+    if existing:
+        mlflow.set_tag("registered", f"already as v{existing.version}")
+        logger.info("Same recipe already registered as %s v%s, skipping.", REGISTERED_MODEL, existing.version)
+        return
+
+    version = log_and_register(
+        python_model=XrayFeatureModel(),
+        artifacts={"pipeline": str(pipeline_path)},
+        model_config=model_config,
+        expected_test_pred=y_pred,
+        lineage_tags={
+            **key_tags,
+            "model_family": model_name,
+            "features": ",".join(features),
+            "artifact_sha256": file_sha256(pipeline_path),
+            **fingerprint,
+        },
+        description=f"{model_name.upper()} on {'+'.join(features)} features (scaler={use_scaler}).",
+        loader=loader,
+        client=client,
+    )
+    mlflow.set_tag("registered", f"v{version}")
 
 
 def main() -> None:
@@ -225,6 +307,12 @@ def main() -> None:
         action="store_true",
         help="Disable StandardScaler in pipeline",
     )
+    parser.add_argument(
+        "--min-val-f1",
+        type=float,
+        default=None,
+        help="Register only if val_f1_macro >= this (default: config.json registration.min_val_f1_macro, else 0.75)",
+    )
     args = parser.parse_args()
 
     train(
@@ -233,6 +321,7 @@ def main() -> None:
         exp_name=args.exp_name,
         use_scaler=not args.no_scale,
         config_path=args.config,
+        min_val_f1=args.min_val_f1,
     )
 
 

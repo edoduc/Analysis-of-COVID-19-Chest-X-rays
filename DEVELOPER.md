@@ -23,17 +23,29 @@ Applique le pipeline de masquage, recadrage, ajustement du contraste (CLAHE) et 
 python src/preprocessing.py
 ```
 
-### Étape 2 : Séparation stratifiée du dataset
-Sépare les images traitées en répertoires `train` et `test` (80% / 20% stratifié) :
+### Étape 2 : Split figé (`data/splits.csv`)
+Le découpage est défini **uniquement** par `data/splits.csv` (colonnes
+`split,class_name,image_path`, chemins relatifs à `data/processed`), versionné avec DVC :
+train 70 % / validation 10 % / test 20 % (le test set est celui du ResNet-50).
 ```bash
-python src/create_split_dataset.py
+uv run dvc pull data/splits.csv.dvc
 ```
+- Tout accès aux données passe par `src.data_loader.DatasetLoader`
+  (`load_split` pour le ML, `torch_dataset` pour le DL). Ne jamais re-splitter ailleurs.
+- `DatasetLoader.fingerprint()` refuse de tourner si `splits.csv` ne correspond pas à
+  `data/splits.csv.dvc` ; chaque run MLflow porte le tag `split_manifest_md5`.
 
 ### Étape 3 : Extraction des caractéristiques ML
-Calcule et enregistre de manière indépendante les matrices de caractéristiques statistiques, LBP et HOG :
+Les features sont versionnées avec DVC : `uv run dvc pull data/features.dvc` suffit.
+Pour les recalculer (stats / LBP / HOG, en 299×299 natif, une matrice par split :
+`X_train_*`, `X_validation_*`, `X_test_*`) :
 ```bash
-python src/feature_extraction_ml.py
+uv run python -m src.feature_extraction_ml
+uv run dvc add data/features
 ```
+`train_ml.py` et `evaluate.py` vérifient que les labels `y_<split>.npy` correspondent
+ligne à ligne au split de `splits.csv`, et refusent sinon. Entraînement sur `train`,
+réglage sur `validation`, score final sur `test`.
 
 ### Étape 4 : Entraînement des modèles
 Entraînez un modèle spécifique sur les caractéristiques de votre choix :
@@ -47,6 +59,12 @@ python src/train_ml.py --model svm --features stats lbp hog
 # XGBoost
 python src/train_ml.py --model xgb --features stats hog
 ```
+
+Chaque run journalise `val_*` (split `validation`) et `test_*` (split `test`). Si
+`val_f1_macro` atteint le seuil (`registration.min_val_f1_macro` dans `config.json`,
+0.75 par défaut, ou `--min-val-f1`), le modèle est enregistré dans MLflow avec son
+extraction de caractéristiques (voir section 5). Une recette déjà enregistrée
+(même modèle, mêmes hyperparamètres, mêmes features, mêmes données) n'est pas dupliquée.
 
 ### Étape 5 : Exécuter l'étude d'ablation globale
 Pour lancer l'entraînement complet de toutes les combinaisons possibles de caractéristiques et de modèles et les enregistrer dans MLflow :
@@ -70,7 +88,95 @@ Une fois entraînés, évaluez les performances globales des modèles et génér
   python src/evaluate.py --type deep --filename resnet50_best.pth
   ```
 
+Les modèles deep sont toujours évalués sur le split `test` du manifeste (aucun repli
+sur un split aléatoire).
+
 * **Modèle Deep Learning Custom CNN (from scratch) :**
   ```bash
-  uv run python src/evaluate.py --type deep --arch custom_cnn --filename cnn_from_scratch.pt
+  uv run python src/evaluate.py --type deep --arch custom_cnn --filename custom_cnn/best_checkpoint.pt
   ```
+
+
+---
+
+## 4. Entraîner un modèle Deep Learning (Colab) sur le split figé
+
+Entraînez sur `train`, faites l'early stopping sur `validation`, n'utilisez jamais `test`.
+Dans Colab, après avoir copié `data/processed` et `data/splits.csv` :
+
+```python
+import hashlib
+import pandas as pd
+import torch
+from pathlib import Path
+from torch.utils.data import DataLoader, Subset
+from torchvision.datasets import ImageFolder
+
+PROCESSED = Path("data/processed")
+splits = pd.read_csv("data/splits.csv")
+
+def split_dataset(split, transform):
+    folder = ImageFolder(PROCESSED, transform=transform)
+    index = {Path(p).relative_to(PROCESSED).as_posix(): i for i, (p, _) in enumerate(folder.samples)}
+    paths = sorted(splits.loc[splits["split"] == split, "image_path"])
+    return Subset(folder, [index[p] for p in paths])
+
+train_ds = split_dataset("train", train_transforms)
+val_ds = split_dataset("validation", eval_transforms)
+
+# Reproductibilité : même ordre de mélange à chaque run, validation non mélangée.
+torch.manual_seed(42)
+g = torch.Generator().manual_seed(42)
+dataloader_train = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, generator=g)
+dataloader_val = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False)
+
+# Vérifie que splits.csv est bien la version commitée dans DVC.
+SPLIT_MD5 = hashlib.md5(open("data/splits.csv", "rb").read()).hexdigest()
+```
+
+Enregistrez la traçabilité dans le checkpoint, à côté de `model_state_dict` :
+`split_manifest_md5`, `classes`, `img_size`, `seed`. `src/register_deep_models.py` refuse
+un checkpoint dont `split_manifest_md5` ne correspond pas au `splits.csv` courant.
+
+Dans le dépôt : `DatasetLoader().torch_dataset("train", transform)`.
+
+---
+
+## 5. Modèles servis : registre MLflow et API
+
+Tous les modèles (DL et ML) sont des versions d'un seul modèle enregistré,
+**`covid_xray_classifier`**. Chaque version est un modèle MLflow *pyfunc*
+(`src/serving/pyfunc_models.py`) qui contient toute la chaîne :
+octets de l'image brute → prétraitement du projet (sans masque pulmonaire) →
+transformation ou extraction de caractéristiques du modèle → modèle →
+une probabilité par classe. L'API ne connaît donc aucune architecture.
+
+Avant d'enregistrer une version, `src/serving/registry.py` :
+* recharge le modèle empaqueté et vérifie qu'il redonne exactement les prédictions
+  de test du run (contrôle de parité) ; sinon rien n'est enregistré ;
+* journalise `serving_test_*` : la chaîne complète sur les images **brutes** du split
+  `test`, sans masque, c'est-à-dire ce que l'API verra réellement ;
+* crée la version avec ses tags de traçabilité (`model_family`, `split_manifest_md5`,
+  `artifact_sha256`, `contract_version`, ...) et l'alias `candidate`.
+
+```bash
+# Modèles DL entraînés sur Colab (ResNet-50, CNN)
+uv run src/register_deep_models.py
+
+# Lister les versions, puis choisir celle que l'API sert (choix manuel, sur la validation)
+uv run python -m src.promote_model --list
+uv run python -m src.promote_model --version 3
+
+# Lancer l'API (sert covid_xray_classifier@champion par défaut)
+uv run uvicorn src.api.main:app
+```
+
+Variables d'environnement (`.env`) :
+* `MLFLOW_TRACKING_URI` : serveur MLflow ;
+* `MODEL_URI` (optionnel) : par défaut `models:/covid_xray_classifier@champion` ;
+* `MAX_UPLOAD_MB` (optionnel, 10 par défaut) ;
+* `XRAY_DEVICE` (optionnel) : `cpu` ou `cuda` pour forcer le périphérique d'inférence.
+
+Changer de modèle servi = déplacer l'alias `champion` puis redémarrer l'API.
+Modifier le prétraitement ou le format d'entrée/sortie impose d'incrémenter
+`CONTRACT_VERSION` (`src/serving/pyfunc_models.py`) et de réenregistrer les modèles.

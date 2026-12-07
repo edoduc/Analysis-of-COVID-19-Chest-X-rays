@@ -14,25 +14,40 @@ import numpy as np
 from scipy.stats import kurtosis, skew
 from skimage.feature import hog, local_binary_pattern
 from skimage.measure import shannon_entropy
-from sklearn.preprocessing import LabelEncoder
 from tqdm import tqdm
 
-from src.config import DATA_DIR, FEATURES_DIR, PROCESSED_DATA_DIR, PROJECT_ROOT, TEST_DATA_DIR, TRAIN_DATA_DIR, load_config
-from src.data_loader import DatasetLoader
+from src.config import DEFAULT_CLASSES, FEATURES_DIR, load_config
+from src.data_loader import SPLITS, DatasetLoader, ManifestError
 from src.logger import get_logger
 
 logger = get_logger(__name__)
+
+def assert_features_match(features_dir: Path, loader: DatasetLoader, splits: Sequence[str]) -> None:
+    """
+    Refuse feature matrices that don't belong to the current splits.csv: the saved
+    labels must equal, row by row, the labels the loader gives for each split.
+    """
+    for split in splits:
+        y_path = Path(features_dir) / f"y_{split}.npy"
+        if not y_path.exists() or not np.array_equal(np.load(y_path), loader.labels(split)):
+            raise ManifestError(
+                f"{y_path} does not match the '{split}' split of splits.csv. "
+                "Re-run `uv run python -m src.feature_extraction_ml` (or `dvc pull data/features.dvc`)."
+            )
 
 
 def extract_stat_features(image: np.ndarray) -> np.ndarray:
     """
     Statistical feature extraction on non-zero region of interest (ROI).
     Returns a 15-dimensional vector.
+
+    All features are float64, like the DVC-tracked data/features the models were
+    trained on: casting to float32 moves values by ~1e-6, enough to flip tree splits.
     """
     pixels = image[image > 0]
 
     if len(pixels) == 0:
-        return np.zeros(15, dtype=np.float32)
+        return np.zeros(15, dtype=np.float64)
 
     grad_x = cv2.Sobel(image.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
     grad_y = cv2.Sobel(image.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
@@ -57,7 +72,7 @@ def extract_stat_features(image: np.ndarray) -> np.ndarray:
             grad_pixels.mean(),
             grad_pixels.std(),
         ],
-        dtype=np.float32,
+        dtype=np.float64,
     )
 
     return features
@@ -78,10 +93,10 @@ def extract_lbp_features(
     n_bins = n_points + 2
 
     if len(lbp_pixels) == 0:
-        return np.zeros(n_bins, dtype=np.float32)
+        return np.zeros(n_bins, dtype=np.float64)
 
     hist, _ = np.histogram(lbp_pixels, bins=n_bins, range=(0, n_bins), density=True)
-    return hist.astype(np.float32)
+    return hist.astype(np.float64)
 
 
 def extract_hog_features(
@@ -107,7 +122,7 @@ def extract_hog_features(
         visualize=False,
         feature_vector=True,
     )
-    return features.astype(np.float32)
+    return features.astype(np.float64)
 
 
 def extract_features_from_images(
@@ -115,6 +130,7 @@ def extract_features_from_images(
     split_name: str,
     lbp_config: dict[str, Any],
     hog_config: dict[str, Any],
+    show_progress: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Extracts stats, LBP, and HOG arrays from a sequence of images.
@@ -132,7 +148,7 @@ def extract_features_from_images(
     cells_per_block = tuple(hog_config.get("cells_per_block", [2, 2]))
     block_norm = hog_config.get("block_norm", "L2-Hys")
 
-    for img in tqdm(images, desc=f"Extracting {split_name} features"):
+    for img in tqdm(images, desc=f"Extracting {split_name} features", disable=not show_progress):
         all_stats.append(extract_stat_features(img))
         all_lbp.append(extract_lbp_features(img, radius=radius, method=method))
         all_hog.append(
@@ -167,16 +183,11 @@ def save_features(
 
 
 def run_feature_extraction(
-    train_dir: Path | str | None = None,
-    test_dir: Path | str | None = None,
-    processed_dir: Path | str | None = None,
     output_dir: Path | str | None = None,
     config_path: Path | str | None = None,
+    loader: DatasetLoader | None = None,
 ) -> None:
-    """
-    Main execution workflow for feature extraction.
-    Prioritizes pre-split frozen directories (train/test), falling back to processed dataset.
-    """
+    """Extracts stats / LBP / HOG matrices for each split of splits.csv (train, validation, test)."""
     config = load_config(config_path)
     fe_config = config.get("feature_extraction", {})
     lbp_config = fe_config.get("lbp", {})
@@ -185,48 +196,14 @@ def run_feature_extraction(
     out_path = Path(output_dir) if output_dir else FEATURES_DIR
     out_path.mkdir(parents=True, exist_ok=True)
 
-    train_path = Path(train_dir) if train_dir else TRAIN_DATA_DIR
-    test_path = Path(test_dir) if test_dir else TEST_DATA_DIR
-    proc_path = Path(processed_dir) if processed_dir else PROCESSED_DATA_DIR
+    loader = loader or DatasetLoader()
+    logger.info("Data fingerprint: %s", loader.fingerprint())
+    np.save(out_path / "classes.npy", np.array(DEFAULT_CLASSES))
 
-    label_encoder = LabelEncoder()
-
-    # Case A: Frozen train and test sets exist on disk (preferred for reproducibility)
-    if train_path.exists() and test_path.exists():
-        logger.info("Detected frozen dataset splits at: %s and %s", train_path, test_path)
-        train_loader = DatasetLoader(data_dir=train_path)
-        test_loader = DatasetLoader(data_dir=test_path)
-
-        x_train, y_train_raw = train_loader.load_dataset()
-        x_test, y_test_raw = test_loader.load_dataset()
-
-        # Fit label encoder on combined classes
-        all_labels = np.concatenate([y_train_raw, y_test_raw])
-        label_encoder.fit(all_labels)
-
-        y_train = label_encoder.transform(y_train_raw)
-        y_test = label_encoder.transform(y_test_raw)
-    else:
-        # Case B: Dynamic split from processed directory
-        logger.info("Frozen splits not found. Loading from processed directory: %s", proc_path)
-        loader = DatasetLoader(data_dir=proc_path)
-        x_train, x_test, y_train, y_test, label_encoder = loader.get_train_test_split()
-
-    # Save classes mapping
-    np.save(out_path / "classes.npy", label_encoder.classes_)
-    logger.info("Saved class mapping: %s", list(label_encoder.classes_))
-
-    # Extract & Save Train Features
-    train_stats, train_lbp, train_hog = extract_features_from_images(
-        x_train, "train", lbp_config, hog_config
-    )
-    save_features(out_path, "train", train_stats, train_lbp, train_hog, y_train)
-
-    # Extract & Save Test Features
-    test_stats, test_lbp, test_hog = extract_features_from_images(
-        x_test, "test", lbp_config, hog_config
-    )
-    save_features(out_path, "test", test_stats, test_lbp, test_hog, y_test)
+    for split in SPLITS:
+        images, labels = loader.load_split(split)
+        stats, lbp, hog_feats = extract_features_from_images(images, split, lbp_config, hog_config)
+        save_features(out_path, split, stats, lbp, hog_feats, labels)
 
     logger.info("All feature extraction completed successfully!")
 
@@ -234,14 +211,10 @@ def run_feature_extraction(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Extract ML features from images.")
     parser.add_argument("--config", type=str, default=None, help="Path to config.json")
-    parser.add_argument("--train-dir", type=str, default=None, help="Path to data/train")
-    parser.add_argument("--test-dir", type=str, default=None, help="Path to data/test")
     parser.add_argument("--output-dir", type=str, default=None, help="Path to output features")
     args = parser.parse_args()
 
     run_feature_extraction(
-        train_dir=args.train_dir,
-        test_dir=args.test_dir,
         output_dir=args.output_dir,
         config_path=args.config,
     )

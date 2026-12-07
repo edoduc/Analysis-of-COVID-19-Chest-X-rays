@@ -1,140 +1,99 @@
+"""
+Tests for DatasetLoader: the single split (data/splits.csv) every model uses.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
 import cv2
 import numpy as np
+import pandas as pd
+import pytest
 
-from src.data_loader import DatasetLoader
+from src.config import DEFAULT_CLASSES
+from src.data_loader import DatasetLoader, ManifestError, md5_of
 
-
-# ---------- Aides pour fabriquer de fausses images ----------
-
-def creer_images(dossier, noms, taille=(20, 20)):
-    dossier.mkdir(parents=True, exist_ok=True)
-    for i, nom in enumerate(noms):
-        image = np.full(taille, i * 10, dtype=np.uint8)
-        cv2.imwrite(str(dossier / nom), image)
+SPLIT_OF = {0: "train", 1: "train", 2: "validation", 3: "test"}
 
 
-def creer_dataset(racine, classes):
-    """classes = {"COVID": 5, "Normal": 5} -> crée 5 images dans chaque dossier."""
-    for nom_classe, nombre in classes.items():
-        creer_images(racine / nom_classe, [f"img{i}.png" for i in range(nombre)])
+@pytest.fixture
+def loader(tmp_path: Path) -> DatasetLoader:
+    processed = tmp_path / "processed"
+    rows = []
+    for cls in DEFAULT_CLASSES:
+        (processed / cls).mkdir(parents=True)
+        for i, split in SPLIT_OF.items():
+            cv2.imwrite(str(processed / cls / f"{cls}-{i}.png"), np.full((32, 32), i, np.uint8))
+            rows.append((split, cls, f"{cls}/{cls}-{i}.png"))
+    manifest = tmp_path / "splits.csv"
+    pd.DataFrame(rows, columns=["split", "class_name", "image_path"]).to_csv(manifest, index=False)
+    return DatasetLoader(processed, manifest, image_size=(16, 16))
 
 
-# ---------- get_classes ----------
-
-def test_get_classes_renvoie_les_dossiers_tries(tmp_path):
-    (tmp_path / "b").mkdir()
-    (tmp_path / "a").mkdir()
-    (tmp_path / "fichier.txt").write_text("pas un dossier")
-    loader = DatasetLoader(tmp_path)
-    assert loader.get_classes() == ["a", "b"]
+def commit_to_dvc(loader: DatasetLoader) -> None:
+    """Simulates `dvc add`: writes the .dvc file with the manifest's md5."""
+    path = loader.manifest_path
+    path.with_name(path.name + ".dvc").write_text(f"outs:\n- md5: {md5_of(path)}\n  path: {path.name}\n")
 
 
-def test_get_classes_dossier_absent(tmp_path):
-    loader = DatasetLoader(tmp_path / "inexistant")
-    assert loader.get_classes() == []
+def test_splits_are_disjoint_and_complete(loader: DatasetLoader):
+    parts = [set(loader.split_frame(s)["image_path"]) for s in ("train", "validation", "test")]
+    assert [len(p) for p in parts] == [8, 4, 4]
+    assert not (parts[0] & parts[1] or parts[0] & parts[2] or parts[1] & parts[2])
 
 
-# ---------- iter_image_paths ----------
-
-def test_iter_image_paths_garde_seulement_les_images_et_trie(tmp_path):
-    dossier = tmp_path / "COVID"
-    creer_images(dossier, ["img2.png", "img1.png"])
-    (dossier / "notes.txt").write_text("je ne suis pas une image")
-
-    loader = DatasetLoader(tmp_path)
-    resultat = [(p.name, cls) for p, cls in loader.iter_image_paths()]
-
-    assert resultat == [("img1.png", "COVID"), ("img2.png", "COVID")]
+def test_load_split_is_deterministic_with_class_labels(loader: DatasetLoader):
+    x1, y1 = loader.load_split("test")
+    x2, y2 = DatasetLoader(loader.processed_dir, loader.manifest_path, (16, 16)).load_split("test")
+    assert x1.shape == (4, 16, 16)
+    assert np.array_equal(x1, x2) and y1.tolist() == y2.tolist() == [0, 1, 2, 3]
 
 
-# ---------- read_single_image ----------
-
-def test_read_single_image_redimensionne(tmp_path):
-    creer_images(tmp_path, ["a.png"], taille=(20, 20))
-    loader = DatasetLoader(tmp_path, image_size=(8, 8))
-    image = loader.read_single_image(tmp_path / "a.png")
-    assert image.shape == (8, 8)
+def test_torch_dataset_matches_load_split(loader: DatasetLoader):
+    ds = loader.torch_dataset("test")
+    assert [ds.dataset.targets[i] for i in ds.indices] == loader.load_split("test")[1].tolist()
 
 
-def test_read_single_image_illisible_renvoie_none(tmp_path):
-    faux = tmp_path / "casse.png"
-    faux.write_text("ceci n'est pas une image")
-    loader = DatasetLoader(tmp_path, image_size=(8, 8))
-    assert loader.read_single_image(faux) is None
-    assert loader.read_single_image(tmp_path / "inexistant.png") is None
+def test_image_listed_twice_is_rejected(loader: DatasetLoader):
+    df = pd.read_csv(loader.manifest_path)
+    pd.concat([df, df.iloc[[0]].assign(split="test")]).to_csv(loader.manifest_path, index=False)
+    with pytest.raises(ManifestError, match="leakage"):
+        loader.load_manifest()
 
 
-# ---------- load_dataset ----------
+def test_fingerprint_requires_the_dvc_committed_manifest(loader: DatasetLoader):
+    commit_to_dvc(loader)
+    assert loader.fingerprint()["split_manifest_md5"] == md5_of(loader.manifest_path)
 
-def test_load_dataset_images_et_labels(tmp_path):
-    creer_dataset(tmp_path, {"COVID": 2, "Normal": 2})
-    loader = DatasetLoader(tmp_path, image_size=(8, 8))
-    x, y = loader.load_dataset()
-    assert x.shape == (4, 8, 8)
-    assert len(y) == 4
-    assert set(y) == {0, 1}
-
-
-def test_load_dataset_dossier_vide(tmp_path):
-    loader = DatasetLoader(tmp_path, image_size=(8, 8))
-    x, y = loader.load_dataset()
-    assert x.shape == (0, 8, 8)
-    assert y.size == 0
+    # Moving one image between splits without `dvc add` must be refused.
+    df = pd.read_csv(loader.manifest_path)
+    df.loc[0, "split"] = "validation"
+    df.to_csv(loader.manifest_path, index=False)
+    with pytest.raises(ManifestError, match="differs"):
+        DatasetLoader(loader.processed_dir, loader.manifest_path).fingerprint()
 
 
-# ---------- get_train_test_split ----------
+def test_features_must_match_the_split(loader: DatasetLoader, tmp_path: Path):
+    from src.feature_extraction_ml import assert_features_match
 
-def test_get_train_test_split_tailles(tmp_path):
-    creer_dataset(tmp_path, {"COVID": 5, "Normal": 5})
-    loader = DatasetLoader(tmp_path, image_size=(8, 8))
-    x_train, x_test, y_train, y_test, encoder = loader.get_train_test_split(
-        test_size=0.2, random_state=42
-    )
-    assert len(x_train) == 8
-    assert len(x_test) == 2
-    assert len(y_train) == 8
-    assert len(y_test) == 2
-    assert list(encoder.classes_) == ["COVID", "Normal"]
+    np.save(tmp_path / "y_test.npy", loader.labels("test"))
+    assert_features_match(tmp_path, loader, ["test"])
+
+    np.save(tmp_path / "y_test.npy", loader.labels("test")[::-1])  # same labels, wrong rows
+    with pytest.raises(ManifestError, match="does not match"):
+        assert_features_match(tmp_path, loader, ["test"])
 
 
-# ---------- split_and_save_dataset ----------
+def test_raw_paths_map_to_the_original_images(loader: DatasetLoader, tmp_path: Path):
+    raw = tmp_path / "raw"
+    for rel in loader.split_frame("test")["image_path"]:
+        target = raw / Path(rel).parent / "images" / Path(rel).name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+    paths = loader.raw_paths("test", raw)
+    assert [p.name for p in paths] == [Path(r).name for r in loader.split_frame("test")["image_path"]]
 
-def test_split_and_save_dataset_copie_les_fichiers(tmp_path):
-    source = tmp_path / "source"
-    sortie = tmp_path / "sortie"
-    creer_dataset(source, {"COVID": 5, "Normal": 5})
-
-    DatasetLoader(source).split_and_save_dataset(sortie, test_size=0.2, random_state=42)
-
-    for classe in ["COVID", "Normal"]:
-        train = {p.name for p in (sortie / "train" / classe).iterdir()}
-        test = {p.name for p in (sortie / "test" / classe).iterdir()}
-        assert len(train) == 4
-        assert len(test) == 1
-        assert train.isdisjoint(test)  # aucune image dans les deux groupes
-        # les originaux sont copiés, pas déplacés
-        assert len(list((source / classe).iterdir())) == 5
-
-
-def test_split_and_save_dataset_classe_vide_ignoree(tmp_path):
-    source = tmp_path / "source"
-    sortie = tmp_path / "sortie"
-    creer_dataset(source, {"COVID": 5})
-    (source / "Vide").mkdir()
-
-    DatasetLoader(source).split_and_save_dataset(sortie)
-
-    assert (sortie / "train" / "COVID").is_dir()
-    assert not (sortie / "train" / "Vide").exists()
-
-
-def test_split_and_save_dataset_est_reproductible(tmp_path):
-    source = tmp_path / "source"
-    creer_dataset(source, {"COVID": 10})
-
-    DatasetLoader(source).split_and_save_dataset(tmp_path / "sortie1", random_state=42)
-    DatasetLoader(source).split_and_save_dataset(tmp_path / "sortie2", random_state=42)
-
-    test1 = sorted(p.name for p in (tmp_path / "sortie1" / "test" / "COVID").iterdir())
-    test2 = sorted(p.name for p in (tmp_path / "sortie2" / "test" / "COVID").iterdir())
-    assert test1 == test2
+    paths[0].unlink()
+    with pytest.raises(ManifestError, match="raw images missing"):
+        loader.raw_paths("test", raw)

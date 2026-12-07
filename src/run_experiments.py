@@ -32,6 +32,7 @@ def run_ablation_study(
     models: Sequence[str] = ("rf", "svm"),
     features: Sequence[str] = ("stats", "lbp", "hog"),
     exp_name: str = "XRay_Ablation_Study",
+    min_val_f1: float | None = None,
 ) -> None:
     """
     Runs automated grid of training runs using secure subprocess execution.
@@ -67,6 +68,8 @@ def run_ablation_study(
                 "--exp_name",
                 exp_name,
             ]
+            if min_val_f1 is not None:
+                cmd += ["--min-val-f1", str(min_val_f1)]
 
             start_time = time.time()
             try:
@@ -108,12 +111,19 @@ def main() -> None:
         default="XRay_Ablation_Study",
         help="MLflow experiment name",
     )
+    parser.add_argument(
+        "--min-val-f1",
+        type=float,
+        default=None,
+        help="Registration threshold passed to train_ml (default: from config.json)",
+    )
     args = parser.parse_args()
 
     run_ablation_study(
         models=args.models,
         features=args.features,
         exp_name=args.exp_name,
+        min_val_f1=args.min_val_f1,
     )
 
 

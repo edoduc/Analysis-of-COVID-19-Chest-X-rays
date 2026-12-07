@@ -14,9 +14,9 @@ from streamlit_app.core.preprocessing import run_pipeline
 
 # (label affiché, dossier, classe canonique du modèle)
 CLASS_FOLDERS = [
-    ("COVID", "covid", "COVID"),
-    ("Normal", "normal", "Normal"),
-    ("Lung Opacity", "lung_opacity", "Lung_Opacity"),
+    ("COVID", "COVID", "COVID"),
+    ("Normal", "Normal", "Normal"),
+    ("Lung Opacity", "Lung_Opacity", "Lung_Opacity"),
     ("Viral Pneumonia", "Viral Pneumonia", "Viral Pneumonia"),
 ]
 
