@@ -4,8 +4,7 @@ services:
     image: covid-xray
     command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --artifacts-destination /mlflow/mlartifacts --allowed-hosts mlflow:*,localhost:*,127.0.0.1:*
     volumes:
-      - ./mlflow.db:/mlflow/mlflow.db
-      - ./mlartifacts:/mlflow/mlartifacts
+      - ./mlflow-data:/mlflow
     ports:
       - "5000:5000"
 
@@ -16,7 +15,7 @@ services:
     environment:
       MLFLOW_TRACKING_URI: http://mlflow:5000
     ports:
-      - "8000:8000"
+      - "8001:8000"
     depends_on:
       - mlflow
     restart: on-failure
