@@ -19,13 +19,14 @@ from sklearn.metrics import (
 )
 
 import torch
-import torch.nn as nn
 
 from src.config import DEFAULT_CLASSES, FEATURES_DIR, MODELS_DIR, PROJECT_ROOT, REPORTS_DIR
 from src.data_loader import DatasetLoader
 from src.feature_extraction_ml import assert_features_match
 from src.logger import get_logger
 from src.models import build_model
+from src.models.checkpoint import load_weights
+from src.models.transforms import eval_transform_for  # noqa: F401  (re-exported)
 
 logger = get_logger(__name__)
 
@@ -34,16 +35,16 @@ logger = get_logger(__name__)
 DATASET_NAME = "covid_xray_test"
 
 
-def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
-    """Test metrics logged identically for every model family."""
+def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray, prefix: str = "test") -> dict[str, float]:
+    """Metrics logged identically for every model family, named `<prefix>_<metric>`."""
     p, r, f1, _ = precision_recall_fscore_support(y_true, y_pred, average="macro", zero_division=0)
     _, _, f1_w, _ = precision_recall_fscore_support(y_true, y_pred, average="weighted", zero_division=0)
     return {
-        "test_accuracy": float(accuracy_score(y_true, y_pred)),
-        "test_precision_macro": float(p),
-        "test_recall_macro": float(r),
-        "test_f1_macro": float(f1),
-        "test_f1_weighted": float(f1_w),
+        f"{prefix}_accuracy": float(accuracy_score(y_true, y_pred)),
+        f"{prefix}_precision_macro": float(p),
+        f"{prefix}_recall_macro": float(r),
+        f"{prefix}_f1_macro": float(f1),
+        f"{prefix}_f1_weighted": float(f1_w),
     }
 
 
@@ -81,46 +82,6 @@ def evaluate_ml_model(
     return y_test, y_pred, y_prob
 
 
-def load_pytorch_checkpoint(model: nn.Module, model_path: Path, device: torch.device) -> nn.Module:
-    """
-    Safely loads weights into model, prioritizing weights_only=True.
-    Loads to CPU first to avoid GPU deserialization OOM spikes, then transfers to device.
-    """
-    try:
-        checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
-    except Exception as e:
-        logger.warning(
-            "weights_only=True failed (%s). Falling back to weights_only=False (ensure model source is trusted).", e
-        )
-        checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
-
-    state_dict = (
-        checkpoint["model_state_dict"]
-        if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint
-        else checkpoint
-    )
-    model.load_state_dict(state_dict)
-    try:
-        return model.to(device).eval()
-    except (torch.AcceleratorError, RuntimeError) as e:
-        logger.warning("Transfer to %s failed (%s). Falling back to CPU.", device, e)
-        return model.to("cpu").eval()
-
-
-def eval_transform_for(arch: str, img_size: tuple[int, int] = (224, 224)):
-    """Evaluation transform matching how each architecture was trained."""
-    from torchvision import transforms
-
-    steps = [
-        transforms.Resize(img_size),
-        transforms.Grayscale(num_output_channels=3),
-        transforms.ToTensor(),
-    ]
-    if arch.lower() != "custom_cnn":
-        steps.append(transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]))
-    return transforms.Compose(steps)
-
-
 def evaluate_deep_model(
     model_path: Path,
     arch: str = "resnet50",
@@ -142,8 +103,11 @@ def evaluate_deep_model(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Requested device: %s", device)
 
-    model = build_model(arch, num_classes=len(DEFAULT_CLASSES))
-    model = load_pytorch_checkpoint(model, model_path, device)
+    model = load_weights(build_model(arch, num_classes=len(DEFAULT_CLASSES)), model_path)
+    try:
+        model = model.to(device)
+    except (torch.AcceleratorError, RuntimeError) as e:
+        logger.warning("Transfer to %s failed (%s). Falling back to CPU.", device, e)
     actual_device = next(model.parameters()).device
     logger.info("Active model compute device: %s", actual_device)
 

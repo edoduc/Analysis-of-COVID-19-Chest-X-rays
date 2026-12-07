@@ -83,3 +83,17 @@ def test_features_must_match_the_split(loader: DatasetLoader, tmp_path: Path):
     np.save(tmp_path / "y_test.npy", loader.labels("test")[::-1])  # same labels, wrong rows
     with pytest.raises(ManifestError, match="does not match"):
         assert_features_match(tmp_path, loader, ["test"])
+
+
+def test_raw_paths_map_to_the_original_images(loader: DatasetLoader, tmp_path: Path):
+    raw = tmp_path / "raw"
+    for rel in loader.split_frame("test")["image_path"]:
+        target = raw / Path(rel).parent / "images" / Path(rel).name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+    paths = loader.raw_paths("test", raw)
+    assert [p.name for p in paths] == [Path(r).name for r in loader.split_frame("test")["image_path"]]
+
+    paths[0].unlink()
+    with pytest.raises(ManifestError, match="raw images missing"):
+        loader.raw_paths("test", raw)

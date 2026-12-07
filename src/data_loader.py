@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from src.config import DEFAULT_CLASSES, PROCESSED_DATA_DIR, SPLITS_FILE
+from src.config import DEFAULT_CLASSES, PROCESSED_DATA_DIR, RAW_DATA_DIR, SPLITS_FILE
 
 if TYPE_CHECKING:
     from torch.utils.data import Subset
@@ -99,6 +99,25 @@ class DatasetLoader:
                 raise ManifestError(f"Unreadable image: {rel_path}")
             images.append(cv2.resize(img, self.image_size) if self.image_size else img)
         return np.stack(images), self.labels(splits)
+
+    def raw_paths(self, splits: str | Iterable[str], raw_dir: Path | str = RAW_DATA_DIR) -> list[Path]:
+        """
+        Original (unprocessed) image of each row, in `split_frame` order:
+        '<class>/<file>' maps to '<raw_dir>/<class>/images/<file>'.
+        Used to measure models on the images a user would actually upload.
+        """
+        raw_dir = Path(raw_dir)
+        paths = [
+            raw_dir / Path(p).parent / "images" / Path(p).name
+            for p in self.split_frame(splits)["image_path"]
+        ]
+        missing = [p for p in paths if not p.is_file()]
+        if missing:
+            raise ManifestError(
+                f"{len(missing)} raw images missing from {raw_dir}, e.g. {missing[:3]}. "
+                "Run `uv run dvc pull data/raw.dvc`."
+            )
+        return paths
 
     def torch_dataset(self, splits: str | Iterable[str], transform=None) -> "Subset":
         """ImageFolder over data/processed restricted to the requested split(s) (for DL)."""
