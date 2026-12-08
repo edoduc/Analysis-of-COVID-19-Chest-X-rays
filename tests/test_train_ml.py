@@ -32,6 +32,7 @@ class FauxMlflow:
         self.uri = None
         self.experience = None
         self.nom_run = None
+        self.tags = {}
 
     def set_tracking_uri(self, uri):
         self.uri = uri
@@ -58,6 +59,12 @@ class FauxMlflow:
     def log_metric(self, cle, valeur):
         self.metrics[cle] = valeur
 
+    def log_metrics(self, metrics):
+        self.metrics.update(metrics)
+
+    def set_tag(self, cle, valeur):
+        self.tags[cle] = valeur
+
     def log_artifact(self, *args, **kwargs):
         pass
 
@@ -72,12 +79,20 @@ def faux_mlflow(monkeypatch):
         "start_run",
         "log_param",
         "log_metric",
+        "log_metrics",
         "log_artifact",
+        "set_tag",
     ]:
         monkeypatch.setattr(module.mlflow, nom, getattr(faux, nom))
     # on évite d'enregistrer un vrai modèle dans MLflow
     monkeypatch.setattr(module.mlflow.sklearn, "log_model", lambda **kwargs: None)
+    monkeypatch.setattr(module, "log_test_dataset", lambda loader, fingerprint: None)
     return faux
+
+
+class FauxDatasetLoader:
+    def fingerprint(self):
+        return {"split_manifest_md5": "manifest-test"}
 
 
 # ---------- load_and_combine_features ----------
@@ -164,11 +179,15 @@ def environnement_train(tmp_path, monkeypatch, faux_mlflow):
     """Dossiers temporaires, config vide et adresse MLflow factice."""
     features = tmp_path / "features"
     modeles = tmp_path / "modeles"
-    sauver_features(features, "train", ["stats", "hog"], n=10)
-    sauver_features(features, "test", ["stats", "hog"], n=6)
+    for split, count in [("train", 10), ("validation", 6), ("test", 6)]:
+        sauver_features(features, split, ["stats", "hog"], n=count)
     monkeypatch.setattr(module, "FEATURES_DIR", features)
     monkeypatch.setattr(module, "MODELS_DIR", modeles)
-    monkeypatch.setattr(module, "load_config", lambda chemin: {})
+    monkeypatch.setattr(
+        module, "load_config", lambda chemin: {"registration": {"min_val_f1_macro": 2.0}}
+    )
+    monkeypatch.setattr(module, "DatasetLoader", FauxDatasetLoader)
+    monkeypatch.setattr(module, "assert_features_match", lambda *args: None)
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "fichier_factice")
     return {"modeles": modeles, "mlflow": faux_mlflow}
 
@@ -197,7 +216,7 @@ def test_train_enregistre_les_parametres_et_metriques(environnement_train):
     assert faux.params["model_type"] == "rf"
     assert faux.params["feature_vector_size"] == 6
     assert faux.params["use_scaler"] is True
-    for metrique in ["test_accuracy", "test_f1_macro", "test_f1_weighted"]:
+    for metrique in ["val_f1_macro", "test_accuracy", "test_f1_macro", "test_f1_weighted"]:
         assert 0.0 <= faux.metrics[metrique] <= 1.0
 
 

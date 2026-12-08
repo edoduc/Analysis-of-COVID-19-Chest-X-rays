@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 
 from src import evaluate as module
+from src.models.checkpoint import load_weights
 
 
 # ---------- Faux modèles ----------
@@ -60,6 +61,7 @@ def test_evaluate_ml_model_assemble_les_features(tmp_path, monkeypatch):
     np.save(tmp_path / "y_test.npy", np.array([0, 1, 0, 1]))
     faux = FauxModele()
     monkeypatch.setattr(module.joblib, "load", lambda chemin: faux)
+    monkeypatch.setattr(module, "assert_features_match", lambda *args: None)
 
     y_test, y_pred, y_prob = module.evaluate_ml_model(
         Path("modele.joblib"), tmp_path, ["stats", "hog"]
@@ -75,6 +77,7 @@ def test_evaluate_ml_model_sans_predict_proba(tmp_path, monkeypatch):
     np.save(tmp_path / "X_test_stats.npy", np.ones((4, 3)))
     np.save(tmp_path / "y_test.npy", np.array([0, 1, 0, 1]))
     monkeypatch.setattr(module.joblib, "load", lambda chemin: FauxModeleSansProba())
+    monkeypatch.setattr(module, "assert_features_match", lambda *args: None)
 
     _, _, y_prob = module.evaluate_ml_model(Path("m.joblib"), tmp_path, ["stats"])
 
@@ -89,7 +92,7 @@ def test_load_pytorch_checkpoint_state_dict_simple(tmp_path):
     torch.save(source.state_dict(), chemin)
 
     nouveau = nn.Linear(2, 2)
-    resultat = module.load_pytorch_checkpoint(nouveau, chemin, torch.device("cpu"))
+    resultat = load_weights(nouveau, chemin)
 
     assert torch.equal(resultat.weight, source.weight)
     assert resultat.training is False  # le modèle est en mode évaluation
@@ -101,7 +104,7 @@ def test_load_pytorch_checkpoint_format_model_state_dict(tmp_path):
     torch.save({"model_state_dict": source.state_dict()}, chemin)
 
     nouveau = nn.Linear(2, 2)
-    resultat = module.load_pytorch_checkpoint(nouveau, chemin, torch.device("cpu"))
+    resultat = load_weights(nouveau, chemin)
 
     assert torch.equal(resultat.weight, source.weight)
 
