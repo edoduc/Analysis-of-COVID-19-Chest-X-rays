@@ -30,6 +30,20 @@ from src.serving.pyfunc_models import (
 from src.serving.registry import signature
 
 DEMO_IMAGES = sorted(p for p in (DATA_DIR / "demo_samples").rglob("*.png") if not p.stem.endswith("_mask"))
+@pytest.mark.parametrize("arch", ["custom_cnn", "resnet50", "mobilenet"])
+def test_build_model_uses_requested_class_count(arch):
+    model = build_model(arch, num_classes=3)
+    if arch == "resnet50":
+        output_layer = model.fc
+    else:
+        output_layer = model.classifier[-1]
+
+    assert output_layer.out_features == 3
+
+
+def test_build_model_rejects_unknown_architecture():
+    with pytest.raises(ValueError, match="Unknown architecture"):
+        build_model("unknown")
 
 
 @pytest.fixture(scope="module")
