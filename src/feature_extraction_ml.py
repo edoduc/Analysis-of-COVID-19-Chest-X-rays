@@ -186,6 +186,7 @@ def run_feature_extraction(
     output_dir: Path | str | None = None,
     config_path: Path | str | None = None,
     loader: DatasetLoader | None = None,
+    processed_dir: Path | str | None = None,
 ) -> None:
     """Extracts stats / LBP / HOG matrices for each split of splits.csv (train, validation, test)."""
     config = load_config(config_path)
@@ -196,7 +197,7 @@ def run_feature_extraction(
     out_path = Path(output_dir) if output_dir else FEATURES_DIR
     out_path.mkdir(parents=True, exist_ok=True)
 
-    loader = loader or DatasetLoader()
+    loader = loader or DatasetLoader(processed_dir=processed_dir)
     logger.info("Data fingerprint: %s", loader.fingerprint())
     np.save(out_path / "classes.npy", np.array(DEFAULT_CLASSES))
 
@@ -212,11 +213,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Extract ML features from images.")
     parser.add_argument("--config", type=str, default=None, help="Path to config.json")
     parser.add_argument("--output-dir", type=str, default=None, help="Path to output features")
+    parser.add_argument("--processed-dir", type=str, default=None, help="Path to processed input images")
     args = parser.parse_args()
 
     run_feature_extraction(
         output_dir=args.output_dir,
         config_path=args.config,
+        processed_dir=args.processed_dir,
     )
 
 

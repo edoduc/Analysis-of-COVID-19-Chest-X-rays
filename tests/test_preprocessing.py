@@ -149,6 +149,20 @@ def test_preprocess_dataset_ecrit_les_images_traitees(tmp_path):
     assert list((sortie / "Normal").iterdir()) == []
 
 
+def test_preprocess_dataset_sans_masque_traite_toutes_les_images(tmp_path):
+    raw = tmp_path / "raw"
+    sortie = tmp_path / "sortie"
+    ecrire_image(raw / "COVID" / "images" / "a.png")
+    ecrire_image(raw / "COVID" / "images" / "b.png", graine=1)
+
+    module.preprocess_dataset(
+        raw, sortie, classes=["COVID"], target_size=32, use_mask=False
+    )
+
+    assert cv2.imread(str(sortie / "COVID" / "a.png"), cv2.IMREAD_GRAYSCALE).shape == (32, 32)
+    assert cv2.imread(str(sortie / "COVID" / "b.png"), cv2.IMREAD_GRAYSCALE).shape == (32, 32)
+
+
 def test_preprocess_dataset_image_corrompue_ne_plante_pas(tmp_path):
     raw = tmp_path / "raw"
     sortie = tmp_path / "sortie"
@@ -188,6 +202,7 @@ def test_main_utilise_la_config(monkeypatch):
     assert recu["target_size"] == 128
     assert recu["raw_dir"] == module.PROJECT_ROOT / "data/raw/x"
     assert recu["output_dir"] == module.PROJECT_ROOT / "data" / "processed"
+    assert recu["use_mask"] is True
 
 
 def test_main_les_options_ont_priorite(monkeypatch):
@@ -209,3 +224,19 @@ def test_main_les_options_ont_priorite(monkeypatch):
     assert recu["target_size"] == 64
     assert recu["raw_dir"] == "mes_raw"
     assert recu["output_dir"] == "ma_sortie"
+
+
+def test_main_no_mask_utilise_un_dossier_de_sortie_separe(monkeypatch):
+    recu = {}
+    monkeypatch.setattr(sys, "argv", ["preprocessing.py", "--no-mask"])
+    monkeypatch.setattr(
+        module,
+        "load_config",
+        lambda chemin: {"image_size": 128, "paths": {"raw_data_dir": "data/raw/x"}},
+    )
+    monkeypatch.setattr(module, "preprocess_dataset", lambda **kwargs: recu.update(kwargs))
+
+    module.main()
+
+    assert recu["output_dir"] == module.PROJECT_ROOT / "data" / "processed_no_mask"
+    assert recu["use_mask"] is False

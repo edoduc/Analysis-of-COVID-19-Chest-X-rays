@@ -98,13 +98,15 @@ def preprocess_dataset(
     output_dir: Path | str | None = None,
     classes: Sequence[str] | None = None,
     target_size: int = 299,
+    use_mask: bool = True,
 ) -> None:
     """
     Processes the raw dataset directory and writes processed images to disk.
     """
     config = load_config()
     raw_path = Path(raw_dir) if raw_dir else PROJECT_ROOT / config["paths"]["raw_data_dir"]
-    out_path = Path(output_dir) if output_dir else PROJECT_ROOT / "data" / "processed"
+    default_output = "processed" if use_mask else "processed_no_mask"
+    out_path = Path(output_dir) if output_dir else PROJECT_ROOT / "data" / default_output
     class_list = classes or DEFAULT_CLASSES
 
     out_path.mkdir(parents=True, exist_ok=True)
@@ -112,6 +114,7 @@ def preprocess_dataset(
     logger.info("Raw directory: %s", raw_path)
     logger.info("Output directory: %s", out_path)
     logger.info("Target resolution: %dx%d", target_size, target_size)
+    logger.info("Lung masks: %s", "enabled" if use_mask else "disabled")
 
     for cls in class_list:
         image_dir = raw_path / cls / "images"
@@ -129,13 +132,13 @@ def preprocess_dataset(
         for image_path in tqdm(image_paths, desc=f"Processing {cls}"):
             mask_path = mask_dir / image_path.name
 
-            if not mask_path.exists():
+            if use_mask and not mask_path.exists():
                 logger.warning("Mask not found for %s. Skipping.", image_path.name)
                 continue
 
             try:
                 img = load_image_from_path(image_path, size=target_size)
-                mask = load_mask_from_path(mask_path, size=target_size)
+                mask = load_mask_from_path(mask_path, size=target_size) if use_mask else None
                 processed = preprocess_image(img, mask=mask, target_size=target_size)
 
                 output_path = output_class_dir / image_path.name
@@ -161,17 +164,23 @@ def main() -> None:
     parser.add_argument(
         "--size", type=int, default=None, help="Target image size (overrides config)"
     )
+    parser.add_argument(
+        "--no-mask", action="store_false", dest="use_mask", default=True,
+        help="Preprocess images without lung masks",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
     target_size = args.size if args.size else config.get("image_size", 299)
     raw_dir = args.raw_dir if args.raw_dir else PROJECT_ROOT / config["paths"]["raw_data_dir"]
-    output_dir = args.output_dir if args.output_dir else PROJECT_ROOT / "data" / "processed"
+    default_output = "processed" if args.use_mask else "processed_no_mask"
+    output_dir = args.output_dir if args.output_dir else PROJECT_ROOT / "data" / default_output
 
     preprocess_dataset(
         raw_dir=raw_dir,
         output_dir=output_dir,
         target_size=target_size,
+        use_mask=args.use_mask,
     )
 
 
