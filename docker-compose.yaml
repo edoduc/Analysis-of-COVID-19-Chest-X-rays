@@ -6,19 +6,35 @@ services:
     volumes:
       - ./mlflow-data:/mlflow
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
+    networks:
+      - mlflow_backend
 
   api:
     build: .
     image: covid-xray
-    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=172.29.250.10
     environment:
       MLFLOW_TRACKING_URI: http://mlflow:5000
-    ports:
-      - "8001:8000"
     depends_on:
       - mlflow
     restart: on-failure
+    networks:
+      - api_gateway
+      - mlflow_backend
+
+  nginx:
+    image: nginx:stable-alpine
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+    networks:
+      api_gateway:
+        ipv4_address: 172.29.250.10
 
   streamlit:
     build: .
@@ -27,4 +43,11 @@ services:
     volumes:
       - ./models:/app/models
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
+
+networks:
+  api_gateway:
+    ipam:
+      config:
+        - subnet: 172.29.250.0/24
+  mlflow_backend:
