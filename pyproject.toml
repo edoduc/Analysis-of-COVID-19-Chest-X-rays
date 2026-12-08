@@ -147,4 +147,8 @@ notebooks = [
 dev = [
     "dvc[s3]>=3.67.1",
 ]
+test = [
+    "httpx2",
+    "pytest>=8.3,<10",
+]
 
