@@ -80,8 +80,9 @@ uv run python -c "import torch; print(torch.__version__, torch.cuda.is_available
 ## Récupérer les données suivies par DVC
 
 Les fichiers `data/*.dvc` versionnés dans Git décrivent les données stockées sur
-DagsHub : `data/raw`, `data/processed`, `data/features` et `data/splits.csv`.
-Après avoir cloné le dépôt, exécutez ces étapes depuis sa racine.
+DagsHub : données brutes, jeux pré-traités (avec ou sans masques), caractéristiques
+et manifeste des splits. Après avoir cloné le dépôt, exécutez ces étapes depuis sa
+racine.
 
 1. Installer DVC et les dépendances du projet :
 
@@ -106,17 +107,38 @@ avec les identifiants fournis par DagsHub pour le stockage du dépôt. Le modèl
 projet indique que les deux valeurs utilisent le même token. Ce fichier est local,
 ignoré par Git et ne doit jamais être commité.
 
-3. Télécharger les données :
+3. Télécharger uniquement les données nécessaires à votre tâche. Par défaut,
+   évitez `uv run dvc pull` sans cible : cette commande récupère tous les outputs DVC
+   référencés par le commit courant et peut inclure `mlflow.db` et `mlartifacts`, soit
+   plusieurs Go. Choisissez une commande ciblée :
 
 ```bash
-uv run dvc pull
+# Deep learning sur les images pré-traitées avec masques
+uv run dvc pull data/splits.csv.dvc data/processed.dvc
+
+# ResNet50 sans masques
+uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc
+
+# ML classique sans masques
+uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc data/features_no_mask.dvc
+
+# ML classique avec masques
+uv run dvc pull data/splits.csv.dvc data/processed.dvc data/features.dvc
 ```
 
-4. Vérifier l'état local et la synchronisation avec le remote :
+Pour régénérer les données pré-traitées à partir des images originales, récupérez
+aussi `data/raw.dvc`. Pour partager ou récupérer l'historique MLflow, suivez la
+procédure dédiée dans le [guide développeur](./DEVELOPER.md) : ne téléchargez pas
+la base et ses artifacts avec un pull global par inadvertance. Si vous souhaitez
+volontairement récupérer tous les outputs DVC, y compris les artifacts MLflow, lancez
+`uv run dvc pull` et prévoyez l'espace disque nécessaire.
+
+4. Vérifier l'état local et, si nécessaire, la présence des données sur le remote.
+   Exemple pour le jeu ResNet50 sans masques (reprenez les mêmes cibles que votre pull) :
 
 ```bash
-uv run dvc status
-uv run dvc status -c
+uv run dvc status data/splits.csv.dvc data/processed_no_mask.dvc
+uv run dvc status -c data/splits.csv.dvc data/processed_no_mask.dvc
 ```
 
 ## Lancer l'application

@@ -69,6 +69,12 @@ extraction de caractéristiques (voir section 5). Une recette déjà enregistré
 Pour entraîner les modèles sur le jeu pré-traité sans masque, indiquez explicitement
 les deux répertoires. Le serveur MLflow local Docker (`http://127.0.0.1:5000`) est
 utilisé par défaut; `MLFLOW_TRACKING_URI` ou `--tracking-uri` permet de le remplacer.
+Avant le premier entraînement sur ce jeu, récupérez les entrées nécessaires :
+
+```powershell
+uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc data/features_no_mask.dvc
+```
+
 Dans PowerShell, les trois modèles peuvent être lancés dans une même expérience avec :
 
 ```powershell
@@ -93,39 +99,65 @@ DagsHub via `mlflow.db.dvc` et `mlartifacts.dvc`.
 
 ### Partager l'historique MLflow avec DVC
 
-Le partage est séquentiel : une seule personne publie un état à la fois. La base
-SQLite active ne doit pas être copiée ou versionnée pendant que MLflow écrit dedans.
-Avant toute publication ou récupération, arrêter le service MLflow. Ne pas fusionner
-deux bases modifiées séparément : le dernier snapshot remplace l'état précédent.
+La base SQLite et ses artifacts sont partagés comme un snapshot DVC, pas fusionnés.
+Une seule personne publie un état à la fois. Avant toute publication ou récupération,
+arrêter MLflow : ne jamais copier ni versionner `mlflow.db` pendant que le serveur
+écrit dedans. Un pull ne fusionne pas les historiques : selon l'état local, il peut
+remplacer les fichiers suivis ou refuser le checkout. Publier ou sauvegarder d'abord
+tout run local qui doit être conservé.
 
-Pour publier l'état local sur le remote DVC Dagshub :
+Pour publier l'état local sur le remote DVC DagsHub, exécutez depuis la racine du dépôt.
+Le contrôle de `$LASTEXITCODE` est important dans PowerShell : n'enchaînez pas vers le
+push si un `dvc add` a échoué.
 
 ```powershell
 docker compose stop mlflow
+if ($LASTEXITCODE -ne 0) { throw "Could not stop MLflow." }
+
 try {
   uv run dvc add --force mlflow.db
+  if ($LASTEXITCODE -ne 0) { throw "Could not snapshot mlflow.db." }
+
   uv run dvc add --force mlartifacts
-  uv run dvc push
+  if ($LASTEXITCODE -ne 0) { throw "Could not snapshot mlartifacts." }
+
+  uv run dvc push mlflow.db.dvc mlartifacts.dvc
+  if ($LASTEXITCODE -ne 0) { throw "DVC push failed; do not share the pointer commit." }
+
+  uv run dvc status -c mlflow.db.dvc mlartifacts.dvc
+  if ($LASTEXITCODE -ne 0) { throw "Could not check the DVC remote state." }
 }
 finally {
-  docker compose start mlflow
+  docker compose up -d mlflow
 }
 ```
 
-Les pointeurs `mlflow.db.dvc` et `mlartifacts.dvc` doivent ensuite être commités
-ensemble dans Git afin que les collaborateurs récupèrent la même version de la base
-et des artifacts. Pour récupérer ce snapshot après avoir mis à jour le dépôt Git :
+Vérifiez dans la sortie de `dvc status -c` que les deux cibles sont synchronisées.
+Après un push DVC réussi, partagez les deux pointeurs dans le même commit Git, puis
+publiez ce commit sur la branche partagée :
+
+```powershell
+git add mlflow.db.dvc mlartifacts.dvc
+git commit -m "Update shared MLflow snapshot"
+git push
+```
+
+Pour récupérer le snapshot, commencez par mettre à jour le dépôt Git afin d'obtenir
+le commit contenant ces pointeurs. Vérifiez qu'aucun run local non publié ne doit être
+conservé, puis arrêtez MLflow et tirez uniquement les deux cibles :
 
 ```powershell
 docker compose stop mlflow
+if ($LASTEXITCODE -ne 0) { throw "Could not stop MLflow." }
+
 uv run dvc pull mlflow.db.dvc mlartifacts.dvc
-if ($LASTEXITCODE -eq 0) {
-  docker compose start mlflow
-} else {
-  throw "DVC pull failed; MLflow remains stopped to protect the local store."
-}
+if ($LASTEXITCODE -ne 0) { throw "DVC pull failed; MLflow remains stopped." }
+
+docker compose up -d mlflow
+if ($LASTEXITCODE -ne 0) { throw "Could not start MLflow after the pull." }
 ```
 
+Si le pull échoue, laissez MLflow arrêté et corrigez l'erreur avant de le relancer.
 Les identifiants DagsHub restent locaux dans `.dvc/config.local` et ne doivent pas
 être commités. Le fichier modèle est `.dvc/config.local.example`.
 
@@ -211,6 +243,12 @@ Le script `src.train_cnn` reprend les hyperparamètres du notebook ResNet50 et
 entraîne sur les splits figés de `data/splits.csv`, avec les images de
 `data/processed_no_mask`. CUDA est utilisé automatiquement si PyTorch détecte
 un GPU. L'entraînement et l'inscription sont deux étapes séparées :
+
+Pour récupérer les entrées avant l'entraînement :
+
+```powershell
+uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc
+```
 
 ```powershell
 $env:MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
