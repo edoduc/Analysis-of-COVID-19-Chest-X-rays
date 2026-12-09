@@ -32,7 +32,7 @@ def assert_features_match(features_dir: Path, loader: DatasetLoader, splits: Seq
         if not y_path.exists() or not np.array_equal(np.load(y_path), loader.labels(split)):
             raise ManifestError(
                 f"{y_path} does not match the '{split}' split of splits.csv. "
-                "Re-run `uv run python -m src.feature_extraction_ml` (or `dvc pull data/features.dvc`)."
+                f"Re-run `uv run python -m src.feature_extraction_ml` (or `dvc pull data/{Path(features_dir).name}.dvc`)."
             )
 
 

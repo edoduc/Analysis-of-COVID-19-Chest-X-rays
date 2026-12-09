@@ -64,6 +64,21 @@ def test_run_ablation_study_forme_de_la_commande(faux_subprocess):
     assert commande[2:] == ["--model", "rf", "--features", "stats", "--exp_name", "MonTest"]
 
 
+def test_run_ablation_study_transmet_les_dossiers(faux_subprocess):
+    module.run_ablation_study(
+        models=["rf"],
+        features=["stats"],
+        features_dir="data/features_no_mask",
+        processed_dir="data/processed_no_mask",
+    )
+
+    commande = faux_subprocess[0]
+    assert "--features-dir" in commande
+    assert commande[commande.index("--features-dir") + 1] == "data/features_no_mask"
+    assert "--processed-dir" in commande
+    assert commande[commande.index("--processed-dir") + 1] == "data/processed_no_mask"
+
+
 def test_run_ablation_study_passe_plusieurs_features(faux_subprocess):
     module.run_ablation_study(models=["rf"], features=["stats", "hog"])
     derniere = faux_subprocess[-1]
@@ -96,6 +111,8 @@ def test_main_valeurs_par_defaut(monkeypatch):
     assert recu["models"] == ["rf", "svm"]
     assert recu["features"] == ["stats", "lbp", "hog"]
     assert recu["exp_name"] == "XRay_Ablation_Study"
+    assert recu["features_dir"] is None
+    assert recu["processed_dir"] is None
 
 
 def test_main_transmet_les_options(monkeypatch):
@@ -103,7 +120,14 @@ def test_main_transmet_les_options(monkeypatch):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run_experiments.py", "--models", "xgb", "--features", "hog", "--exp_name", "Essai"],
+        [
+            "run_experiments.py",
+            "--models", "xgb",
+            "--features", "hog",
+            "--exp_name", "Essai",
+            "--features-dir", "data/features_no_mask",
+            "--processed-dir", "data/processed_no_mask",
+        ],
     )
     monkeypatch.setattr(module, "run_ablation_study", lambda **kwargs: recu.update(kwargs))
 
@@ -112,3 +136,5 @@ def test_main_transmet_les_options(monkeypatch):
     assert recu["models"] == ["xgb"]
     assert recu["features"] == ["hog"]
     assert recu["exp_name"] == "Essai"
+    assert recu["features_dir"] == "data/features_no_mask"
+    assert recu["processed_dir"] == "data/processed_no_mask"
