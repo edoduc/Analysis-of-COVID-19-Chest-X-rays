@@ -1,0 +1,17 @@
+# API inference runtime only. PyTorch CPU wheels are installed separately in Dockerfile.
+fastapi==0.162.0
+joblib==1.5.3
+mlflow==3.17.2
+numpy==2.4.4
+opencv-python==4.13.0.92
+pandas==3.0.2
+pillow==12.2.0
+python-dotenv==1.2.4
+python-multipart==0.0.32
+pyyaml==6.0.3
+scikit-image==0.26.0
+scikit-learn==1.9.0
+scipy==1.17.1
+tqdm==4.67.3
+uvicorn==0.52.4
+xgboost==3.3.0

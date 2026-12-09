@@ -143,20 +143,30 @@ uv run dvc status -c data/splits.csv.dvc data/processed_no_mask.dvc
 
 ## Lancer l'application
 
-```bash
-uv run streamlit run streamlit_app/app.py
+L'application de présentation est lancée dans Docker Compose avec l'API et Nginx.
+Docker Desktop doit être démarré. Depuis PowerShell, à la racine du dépôt :
+
+```powershell
+winget install --id FiloSottile.mkcert -e
+# Fermer puis rouvrir PowerShell après l'installation de mkcert.
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\nginx\generate-dev-cert.ps1
+docker compose up --build -d
 ```
+
+Le script installe la CA locale mkcert dans les autorités approuvées du profil
+Windows et génère un certificat de développement pour `localhost`. Ouvrir
+`https://localhost:8443`; les détails des services et des contrôles sont dans le
+[guide développeur](./DEVELOPER.md).
 
 ## Utiliser la démonstration
 
-La dernière section de l'application permet de tester le modèle sur une radiographie :
+L'application propose une démonstration de prédiction avec la version actuellement
+promue `champion` dans MLflow :
 
-1. **Sélectionner une image** dans l'un des quatre menus déroulants (un par classe).
-2. Cliquer sur **Pré-traiter** : l'image pré-traitée s'affiche à côté de l'originale.
-3. Cliquer sur **Prédire avec ResNet-50** : la classe prédite, la confiance et les
-   probabilités s'affichent, comparées au label attendu.
-4. Cliquer sur **Interpréter avec Grad-CAM** : les zones ayant influencé la décision
-   sont visualisées.
+1. Sélectionner un échantillon de démonstration ou importer une image PNG/JPG.
+2. Lancer la prédiction; l'interface envoie l'image à l'API derrière Nginx et affiche
+   la classe, les probabilités et la version précise du modèle utilisé.
 
 ---
 
