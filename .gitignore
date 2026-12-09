@@ -43,6 +43,8 @@ htmlcov/
 .coverage
 .coverage.*
 .cache
+# Temporary backup before switching Docker MLflow to the root backend.
+.cache/mlflow-data-before-local-db-20261208/
 nosetests.xml
 coverage.xml
 *.cover
@@ -172,6 +174,8 @@ cython_debug/
 data/raw/
 data/processed/
 data/features/
+data/processed_no_mask/
+data/features_no_mask/
 data/splits.csv
 # Local-only artefacts:
 data/features_old/

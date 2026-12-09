@@ -1,0 +1,6 @@
+outs:
+- md5: ddfdf76ed2f3aff010358913d0eb21c1.dir
+  size: 2529759005
+  nfiles: 1288
+  hash: md5
+  path: mlartifacts

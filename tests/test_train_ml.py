@@ -91,8 +91,11 @@ def faux_mlflow(monkeypatch):
 
 
 class FauxDatasetLoader:
+    def __init__(self, processed_dir=None):
+        self.processed_dir = processed_dir
+
     def fingerprint(self):
-        return {"split_manifest_md5": "manifest-test"}
+        return {"split_manifest_md5": "manifest-test", "processed_data_md5": "processed-test"}
 
 
 # ---------- load_and_combine_features ----------
@@ -192,10 +195,10 @@ def environnement_train(tmp_path, monkeypatch, faux_mlflow):
     return {"modeles": modeles, "mlflow": faux_mlflow}
 
 
-def test_train_sans_adresse_mlflow_leve_une_erreur(environnement_train, monkeypatch):
+def test_train_utilise_mlflow_docker_par_defaut(environnement_train, monkeypatch):
     monkeypatch.delenv("MLFLOW_TRACKING_URI")
-    with pytest.raises(ValueError):
-        module.train(model_name="rf", features=["stats", "hog"])
+    module.train(model_name="rf", features=["stats", "hog"])
+    assert environnement_train["mlflow"].uri == module.DEFAULT_MLFLOW_TRACKING_URI
 
 
 def test_train_sauvegarde_un_modele_utilisable(environnement_train):
@@ -227,6 +230,35 @@ def test_train_sans_scaler(environnement_train):
     assert "scaler" not in pipeline.named_steps
 
 
+def test_train_utilise_les_dossiers_sans_masque(environnement_train, tmp_path, monkeypatch):
+    features_sans_masque = tmp_path / "features_no_mask"
+    processed_sans_masque = tmp_path / "processed_no_mask"
+    for split, count in [("train", 10), ("validation", 6), ("test", 6)]:
+        sauver_features(features_sans_masque, split, ["stats", "hog"], n=count)
+
+    verification = {}
+    monkeypatch.setattr(
+        module,
+        "assert_features_match",
+        lambda directory, loader, splits: verification.update(
+            features_dir=directory,
+            processed_dir=loader.processed_dir,
+            splits=splits,
+        ),
+    )
+    module.train(
+        model_name="rf",
+        features=["stats", "hog"],
+        features_dir=features_sans_masque,
+        processed_dir=processed_sans_masque,
+    )
+
+    assert verification["features_dir"] == features_sans_masque
+    assert verification["processed_dir"] == processed_sans_masque
+    assert verification["splits"] == ("train", "validation", "test")
+    assert (environnement_train["modeles"] / "rf_stats_hog_features_no_mask.joblib").exists()
+
+
 def test_train_features_manquantes(environnement_train):
     with pytest.raises(FileNotFoundError):
         module.train(model_name="rf", features=["lbp"])
@@ -246,6 +278,9 @@ def test_main_valeurs_par_defaut(monkeypatch):
     assert recu["exp_name"] == "XRay_Classical_ML"
     assert recu["use_scaler"] is True
     assert recu["config_path"] is None
+    assert recu["features_dir"] is None
+    assert recu["processed_dir"] is None
+    assert recu["tracking_uri"] is None
 
 
 def test_main_transmet_les_options(monkeypatch):
@@ -253,7 +288,16 @@ def test_main_transmet_les_options(monkeypatch):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["train_ml.py", "--model", "svm", "--features", "lbp", "--no-scale", "--exp_name", "Essai"],
+        [
+            "train_ml.py",
+            "--model", "svm",
+            "--features", "lbp",
+            "--no-scale",
+            "--exp_name", "Essai",
+            "--features-dir", "data/features_no_mask",
+            "--processed-dir", "data/processed_no_mask",
+            "--tracking-uri", "http://localhost:5000",
+        ],
     )
     monkeypatch.setattr(module, "train", lambda **kwargs: recu.update(kwargs))
 
@@ -263,6 +307,9 @@ def test_main_transmet_les_options(monkeypatch):
     assert recu["features"] == ["lbp"]
     assert recu["use_scaler"] is False
     assert recu["exp_name"] == "Essai"
+    assert recu["features_dir"] == "data/features_no_mask"
+    assert recu["processed_dir"] == "data/processed_no_mask"
+    assert recu["tracking_uri"] == "http://localhost:5000"
 
 
 def test_main_modele_invalide_quitte(monkeypatch):

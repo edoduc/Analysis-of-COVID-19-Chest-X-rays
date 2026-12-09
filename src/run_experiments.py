@@ -10,6 +10,7 @@ import itertools
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Sequence
 
 from src.config import PROJECT_ROOT
@@ -33,6 +34,8 @@ def run_ablation_study(
     features: Sequence[str] = ("stats", "lbp", "hog"),
     exp_name: str = "XRay_Ablation_Study",
     min_val_f1: float | None = None,
+    features_dir: Path | str | None = None,
+    processed_dir: Path | str | None = None,
 ) -> None:
     """
     Runs automated grid of training runs using secure subprocess execution.
@@ -68,6 +71,10 @@ def run_ablation_study(
                 "--exp_name",
                 exp_name,
             ]
+            if features_dir is not None:
+                cmd += ["--features-dir", str(features_dir)]
+            if processed_dir is not None:
+                cmd += ["--processed-dir", str(processed_dir)]
             if min_val_f1 is not None:
                 cmd += ["--min-val-f1", str(min_val_f1)]
 
@@ -117,6 +124,18 @@ def main() -> None:
         default=None,
         help="Registration threshold passed to train_ml (default: from config.json)",
     )
+    parser.add_argument(
+        "--features-dir",
+        type=str,
+        default=None,
+        help="Path to the DVC-tracked feature matrices",
+    )
+    parser.add_argument(
+        "--processed-dir",
+        type=str,
+        default=None,
+        help="Path to the processed images used for the manifest",
+    )
     args = parser.parse_args()
 
     run_ablation_study(
@@ -124,6 +143,8 @@ def main() -> None:
         features=args.features,
         exp_name=args.exp_name,
         min_val_f1=args.min_val_f1,
+        features_dir=args.features_dir,
+        processed_dir=args.processed_dir,
     )
 
 

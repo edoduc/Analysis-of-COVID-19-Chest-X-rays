@@ -66,6 +66,101 @@ Chaque run journalise `val_*` (split `validation`) et `test_*` (split `test`). S
 extraction de caractéristiques (voir section 5). Une recette déjà enregistrée
 (même modèle, mêmes hyperparamètres, mêmes features, mêmes données) n'est pas dupliquée.
 
+Pour entraîner les modèles sur le jeu pré-traité sans masque, indiquez explicitement
+les deux répertoires. Le serveur MLflow local Docker (`http://127.0.0.1:5000`) est
+utilisé par défaut; `MLFLOW_TRACKING_URI` ou `--tracking-uri` permet de le remplacer.
+Avant le premier entraînement sur ce jeu, récupérez les entrées nécessaires :
+
+```powershell
+uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc data/features_no_mask.dvc
+```
+
+Dans PowerShell, les trois modèles peuvent être lancés dans une même expérience avec :
+
+```powershell
+$env:MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
+$features = @("stats", "lbp", "hog")
+foreach ($model in @("rf", "svm", "xgb")) {
+  uv run python -m src.train_ml --model $model --features $features `
+    --features-dir data/features_no_mask `
+    --processed-dir data/processed_no_mask `
+    --exp_name XRay_NoMask_ML
+}
+```
+
+Chaque run inclut les identifiants DVC des données de features et des images
+pré-traitées. Les matrices et labels restent suivis par DVC, pas copiés dans MLflow.
+Pour une étude d'ablation, `src.run_experiments` accepte aussi `--features-dir` et
+`--processed-dir`.
+
+Le service MLflow de `docker-compose.yaml` utilise `mlflow.db` et `mlartifacts/` à
+la racine du dépôt. Ces deux sorties sont suivies par DVC et stockées sur le remote
+DagsHub via `mlflow.db.dvc` et `mlartifacts.dvc`.
+
+### Partager l'historique MLflow avec DVC
+
+La base SQLite et ses artifacts sont partagés comme un snapshot DVC, pas fusionnés.
+Une seule personne publie un état à la fois. Avant toute publication ou récupération,
+arrêter MLflow : ne jamais copier ni versionner `mlflow.db` pendant que le serveur
+écrit dedans. Un pull ne fusionne pas les historiques : selon l'état local, il peut
+remplacer les fichiers suivis ou refuser le checkout. Publier ou sauvegarder d'abord
+tout run local qui doit être conservé.
+
+Pour publier l'état local sur le remote DVC DagsHub, exécutez depuis la racine du dépôt.
+Le contrôle de `$LASTEXITCODE` est important dans PowerShell : n'enchaînez pas vers le
+push si un `dvc add` a échoué.
+
+```powershell
+docker compose stop mlflow
+if ($LASTEXITCODE -ne 0) { throw "Could not stop MLflow." }
+
+try {
+  uv run dvc add --force mlflow.db
+  if ($LASTEXITCODE -ne 0) { throw "Could not snapshot mlflow.db." }
+
+  uv run dvc add --force mlartifacts
+  if ($LASTEXITCODE -ne 0) { throw "Could not snapshot mlartifacts." }
+
+  uv run dvc push mlflow.db.dvc mlartifacts.dvc
+  if ($LASTEXITCODE -ne 0) { throw "DVC push failed; do not share the pointer commit." }
+
+  uv run dvc status -c mlflow.db.dvc mlartifacts.dvc
+  if ($LASTEXITCODE -ne 0) { throw "Could not check the DVC remote state." }
+}
+finally {
+  docker compose up -d mlflow
+}
+```
+
+Vérifiez dans la sortie de `dvc status -c` que les deux cibles sont synchronisées.
+Après un push DVC réussi, partagez les deux pointeurs dans le même commit Git, puis
+publiez ce commit sur la branche partagée :
+
+```powershell
+git add mlflow.db.dvc mlartifacts.dvc
+git commit -m "Update shared MLflow snapshot"
+git push
+```
+
+Pour récupérer le snapshot, commencez par mettre à jour le dépôt Git afin d'obtenir
+le commit contenant ces pointeurs. Vérifiez qu'aucun run local non publié ne doit être
+conservé, puis arrêtez MLflow et tirez uniquement les deux cibles :
+
+```powershell
+docker compose stop mlflow
+if ($LASTEXITCODE -ne 0) { throw "Could not stop MLflow." }
+
+uv run dvc pull mlflow.db.dvc mlartifacts.dvc
+if ($LASTEXITCODE -ne 0) { throw "DVC pull failed; MLflow remains stopped." }
+
+docker compose up -d mlflow
+if ($LASTEXITCODE -ne 0) { throw "Could not start MLflow after the pull." }
+```
+
+Si le pull échoue, laissez MLflow arrêté et corrigez l'erreur avant de le relancer.
+Les identifiants DagsHub restent locaux dans `.dvc/config.local` et ne doivent pas
+être commités. Le fichier modèle est `.dvc/config.local.example`.
+
 ### Étape 5 : Exécuter l'étude d'ablation globale
 Pour lancer l'entraînement complet de toutes les combinaisons possibles de caractéristiques et de modèles et les enregistrer dans MLflow :
 ```bash
@@ -141,6 +236,51 @@ un checkpoint dont `split_manifest_md5` ne correspond pas au `splits.csv` couran
 Dans le dépôt : `DatasetLoader().torch_dataset("train", transform)`.
 
 ---
+
+### Entraînement local et inscription ResNet50 sans masques
+
+Le script `src.train_cnn` reprend les hyperparamètres du notebook ResNet50 et
+entraîne sur les splits figés de `data/splits.csv`, avec les images de
+`data/processed_no_mask`. CUDA est utilisé automatiquement si PyTorch détecte
+un GPU. L'entraînement et l'inscription sont deux étapes séparées :
+
+Pour récupérer les entrées avant l'entraînement :
+
+```powershell
+uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc
+```
+
+```powershell
+$env:MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
+$env:PYTHONIOENCODING = "utf-8"
+
+uv run python -m src.train_cnn `
+  --processed-dir data/processed_no_mask `
+  --experiment-name XRay_NoMask_ML `
+  --tracking-uri $env:MLFLOW_TRACKING_URI `
+  --device auto
+
+uv run python -m src.register_no_mask_resnet50 `
+  --checkpoint models/resnet50/resnet50_no_mask_best.pth `
+  --processed-dir data/processed_no_mask `
+  --experiment-name XRay_NoMask_ML `
+  --tracking-uri $env:MLFLOW_TRACKING_URI `
+  --device auto
+```
+
+L'inscription vérifie la lignée du checkpoint, teste la parité du modèle
+empaqueté et mesure la chaîne sur les images brutes sans masque. Elle crée une
+version de `covid_xray_classifier` avec l'alias `candidate`; répéter la commande
+pour les mêmes poids et le même split ne crée pas de doublon. L'API utilise
+`@champion` par défaut. Après examen des métriques :
+
+```powershell
+uv run python -m src.promote_model --list
+uv run python -m src.promote_model --version <version>
+```
+
+La promotion déplace manuellement `@champion`; redémarrez ensuite l'API pour
+qu'elle charge cette version.
 
 ## 5. Modèles servis : registre MLflow et API
 

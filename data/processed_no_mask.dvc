@@ -1,0 +1,6 @@
+outs:
+- md5: c439a1d6be07a18a9b2684cd57e9150d.dir
+  size: 1043958755
+  nfiles: 21165
+  hash: md5
+  path: processed_no_mask

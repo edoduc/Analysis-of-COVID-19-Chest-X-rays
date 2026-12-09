@@ -163,11 +163,17 @@ def test_main_transmet_les_options(monkeypatch):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["feature_extraction_ml.py", "--output-dir", "sortie", "--config", "c.json"],
+        [
+            "feature_extraction_ml.py",
+            "--output-dir", "sortie",
+            "--processed-dir", "images_sans_masque",
+            "--config", "c.json",
+        ],
     )
     monkeypatch.setattr(module, "run_feature_extraction", lambda **kwargs: recu.update(kwargs))
 
     module.main()
 
     assert recu["output_dir"] == "sortie"
+    assert recu["processed_dir"] == "images_sans_masque"
     assert recu["config_path"] == "c.json"

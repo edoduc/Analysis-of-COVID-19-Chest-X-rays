@@ -20,7 +20,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from xgboost import XGBClassifier
 
-from src.config import DEFAULT_CLASSES, FEATURES_DIR, MODELS_DIR, load_config
+from src.config import DEFAULT_CLASSES, FEATURES_DIR, MODELS_DIR, PROCESSED_DATA_DIR, load_config
 from src.data_loader import DatasetLoader, read_dvc_md5
 from src.evaluate import compute_metrics, log_test_dataset
 from src.feature_extraction_ml import assert_features_match
@@ -29,6 +29,7 @@ from src.serving.pyfunc_models import CONTRACT_VERSION, XrayFeatureModel
 from src.serving.registry import REGISTERED_MODEL, file_sha256, find_version, log_and_register
 
 DEFAULT_MIN_VAL_F1 = 0.75
+DEFAULT_MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
 
 logger = get_logger(__name__)
 
@@ -129,6 +130,9 @@ def train(
     use_scaler: bool = True,
     config_path: Path | str | None = None,
     min_val_f1: float | None = None,
+    features_dir: Path | str | None = None,
+    processed_dir: Path | str | None = None,
+    tracking_uri: str | None = None,
 ) -> None:
     """
     Full training workflow: fit on train, score on validation and test, log the run,
@@ -142,38 +146,39 @@ def train(
 
     models_dir = MODELS_DIR
     models_dir.mkdir(parents=True, exist_ok=True)
-    features_dir = FEATURES_DIR
+    selected_features_dir = Path(features_dir) if features_dir is not None else Path(FEATURES_DIR)
+    selected_processed_dir = Path(processed_dir) if processed_dir is not None else Path(PROCESSED_DATA_DIR)
 
-    # Refuse stale features: they must come from the DVC-committed split manifest.
-    loader = DatasetLoader()
+    # Refuse features with labels that do not match the DVC-committed split manifest.
+    loader = DatasetLoader(processed_dir=selected_processed_dir)
     fingerprint = loader.fingerprint()
-    assert_features_match(features_dir, loader, ("train", "validation", "test"))
+    assert_features_match(selected_features_dir, loader, ("train", "validation", "test"))
 
     logger.info("Preparing to train %s with features: %s", model_name.upper(), features)
-    x_train, y_train = load_and_combine_features(features_dir, "train", features)
-    x_val, y_val = load_and_combine_features(features_dir, "validation", features)
-    x_test, y_test = load_and_combine_features(features_dir, "test", features)
+    x_train, y_train = load_and_combine_features(selected_features_dir, "train", features)
+    x_val, y_val = load_and_combine_features(selected_features_dir, "validation", features)
+    x_test, y_test = load_and_combine_features(selected_features_dir, "test", features)
 
     logger.info("Training matrix shape: %s", x_train.shape)
     logger.info("Testing matrix shape: %s", x_test.shape)
 
-    tracking_uri = os.getenv("MLFLOW_TRACKING_URI")
-
-    if not tracking_uri:
-        raise ValueError("MLFLOW_TRACKING_URI is not configured")
-
+    tracking_uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI") or DEFAULT_MLFLOW_TRACKING_URI
     mlflow.set_tracking_uri(tracking_uri)
 
     logger.info("MLflow Tracking URI: %s", mlflow.get_tracking_uri())
 
     mlflow.set_experiment(exp_name)
     run_name = f"{model_name}_{'_'.join(features)}"
+    features_data_md5 = read_dvc_md5(selected_features_dir) or "unknown"
 
     with mlflow.start_run(run_name=run_name):
         mlflow.log_param("model_type", model_name)
         mlflow.log_param("features_used", list(features))
         mlflow.log_param("feature_vector_size", x_train.shape[1])
         mlflow.log_param("use_scaler", use_scaler)
+        mlflow.log_param("features_dataset", selected_features_dir.name)
+        mlflow.log_param("processed_dataset", selected_processed_dir.name)
+        mlflow.set_tag("features_data_md5", features_data_md5)
         log_test_dataset(loader, fingerprint)
 
         spec_config = models_config.get(model_name, {})
@@ -195,7 +200,12 @@ def train(
         logger.info("Validation metrics: %s", {k: round(v, 4) for k, v in val_metrics.items()})
         logger.info("Test metrics: %s", {k: round(v, 4) for k, v in metrics.items()})
 
-        model_path = models_dir / f"{model_name}_{'_'.join(features)}.joblib"
+        dataset_suffix = (
+            ""
+            if selected_features_dir.resolve() == Path(FEATURES_DIR).resolve()
+            else f"_{selected_features_dir.name}"
+        )
+        model_path = models_dir / f"{model_name}_{'_'.join(features)}{dataset_suffix}.joblib"
         joblib.dump(pipeline, model_path)
         logger.info("Model pipeline saved locally to %s", model_path)
 
@@ -211,6 +221,7 @@ def train(
             spec_config=spec_config,
             use_scaler=use_scaler,
             fe_config=fe_config,
+            features_dir=selected_features_dir,
             y_pred=y_pred,
             loader=loader,
             fingerprint=fingerprint,
@@ -225,6 +236,7 @@ def register_pipeline(
     spec_config: dict[str, Any],
     use_scaler: bool,
     fe_config: dict[str, Any],
+    features_dir: Path,
     y_pred: np.ndarray,
     loader: DatasetLoader,
     fingerprint: dict[str, str],
@@ -244,7 +256,7 @@ def register_pipeline(
     key_tags = {
         "recipe_sha256": recipe_sha,
         "split_manifest_md5": fingerprint["split_manifest_md5"],
-        "features_data_md5": read_dvc_md5(FEATURES_DIR) or "unknown",
+        "features_data_md5": read_dvc_md5(features_dir) or "unknown",
         "contract_version": CONTRACT_VERSION,
     }
     existing = find_version(client, key_tags)
@@ -303,6 +315,24 @@ def main() -> None:
         help="Path to config.json",
     )
     parser.add_argument(
+        "--features-dir",
+        type=str,
+        default=None,
+        help="Path to the DVC-tracked feature matrices",
+    )
+    parser.add_argument(
+        "--processed-dir",
+        type=str,
+        default=None,
+        help="Path to the processed images used for the manifest",
+    )
+    parser.add_argument(
+        "--tracking-uri",
+        type=str,
+        default=None,
+        help="MLflow server URI (defaults to MLFLOW_TRACKING_URI or local Docker MLflow)",
+    )
+    parser.add_argument(
         "--no-scale",
         action="store_true",
         help="Disable StandardScaler in pipeline",
@@ -322,6 +352,9 @@ def main() -> None:
         use_scaler=not args.no_scale,
         config_path=args.config,
         min_val_f1=args.min_val_f1,
+        features_dir=args.features_dir,
+        processed_dir=args.processed_dir,
+        tracking_uri=args.tracking_uri,
     )
 
 

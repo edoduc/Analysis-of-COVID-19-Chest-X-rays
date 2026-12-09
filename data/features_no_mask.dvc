@@ -1,0 +1,6 @@
+outs:
+- md5: d8a83c28ba48457c636dc36e2d3ef8e0.dir
+  size: 104641664
+  nfiles: 13
+  hash: md5
+  path: features_no_mask
