@@ -1,0 +1,17 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir streamlit==1.62.0 pandas==3.0.2
+
+ENV PYTHONPATH="/app"
+
+COPY .streamlit ./.streamlit
+COPY config.json ./config.json
+COPY data/demo_samples ./data/demo_samples
+COPY reports/figures ./reports/figures
+COPY models/k_nearest_neighbors/knn_results.csv ./models/k_nearest_neighbors/knn_results.csv
+COPY models/support_vector_machine/svm_results.csv ./models/support_vector_machine/svm_results.csv
+COPY models/xgboost/xgb_results.csv ./models/xgboost/xgb_results.csv
+COPY models/resnet50/resnet50_history.csv ./models/resnet50/resnet50_history.csv
+COPY streamlit_app_v2 ./streamlit_app_v2

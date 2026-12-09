@@ -10,6 +10,16 @@ services:
       - "127.0.0.1:5000:5000"
     networks:
       - mlflow_backend
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
   api:
     build: .
@@ -18,7 +28,8 @@ services:
     environment:
       MLFLOW_TRACKING_URI: http://mlflow:5000
     depends_on:
-      - mlflow
+      mlflow:
+        condition: service_healthy
     deploy:
       replicas: 3
     restart: on-failure
@@ -52,19 +63,37 @@ services:
     depends_on:
       api:
         condition: service_healthy
+      streamlit:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       api_gateway:
         ipv4_address: 172.29.250.10
 
   streamlit:
-    build: .
-    image: covid-xray
-    command: streamlit run streamlit_app/app.py --server.address 0.0.0.0 --server.port 8501
-    volumes:
-      - ./models:/app/models
-    ports:
-      - "127.0.0.1:8501:8501"
+    build:
+      context: .
+      dockerfile: Dockerfile.streamlit
+    image: covid-xray-streamlit
+    command: streamlit run streamlit_app_v2/app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true --browser.gatherUsageStats false
+    environment:
+      XRAY_API_BASE_URL: http://nginx:8081
+      XRAY_API_TIMEOUT_SECONDS: "120"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - api_gateway
 
 networks:
   api_gateway:

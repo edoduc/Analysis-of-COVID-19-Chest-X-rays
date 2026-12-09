@@ -325,37 +325,49 @@ Modifier le prétraitement ou le format d'entrée/sortie impose d'incrémenter
 
 Nginx est le point d'entrée de l'API. Il termine TLS et répartit les requêtes vers
 les conteneurs du service `api` via le DNS Docker. Seule l'API est répliquée; MLflow
-reste une instance unique, notamment parce que son backend actuel est SQLite. Le
-service Streamlit n'est pas routé par Nginx et n'est pas inclus dans les commandes
-ci-dessous. Chaque réplica charge le modèle au démarrage; après une promotion MLflow,
-recréez tous les réplicas pour qu'ils chargent le nouvel alias.
+reste une instance unique, notamment parce que son backend actuel est SQLite. La
+nouvelle interface Streamlit est servie par Nginx sur `/`; ses requêtes d'inférence
+passent par un listener interne Nginx pour utiliser le même load balancer. Chaque
+réplica API charge le modèle au démarrage; après une promotion MLflow, recréez les
+réplicas pour qu'ils chargent le nouvel alias.
 
 ### Développement local
 
-Le certificat auto-signé ci-dessous est uniquement destiné à `localhost`. Il est
-ignoré par Git et ne doit pas servir en production. Sous PowerShell, depuis la racine :
+Le certificat mkcert est signé par une CA locale installée dans les autorités
+approuvées du profil Windows. Il est ignoré par Git et réservé au développement
+local. Depuis PowerShell à la racine, installez mkcert, puis fermez et rouvrez
+PowerShell avant de générer le certificat :
 
 ```powershell
+winget install --id FiloSottile.mkcert -e
+# Fermer puis rouvrir PowerShell après l'installation de mkcert.
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 .\nginx\generate-dev-cert.ps1
-docker compose up --build -d mlflow api nginx
+docker compose up --build -d
 ```
 
-L'API est accessible par HTTPS sur `https://localhost:8443`; le port HTTP local
-`8080` redirige vers HTTPS. Le navigateur signalera le certificat auto-signé. Pour
-les contrôles locaux, `curl.exe -k` ignore cette vérification de confiance :
+L'interface est disponible sur `https://localhost:8443`; le port HTTP local `8080`
+redirige vers HTTPS. L'API est accessible sous `/api/` (par exemple `/api/health`);
+le listener `8081` utilisé par Streamlit reste interne au réseau Docker et n'est pas
+publié sur l'hôte. Pour les contrôles locaux avec curl, `--ssl-no-revoke` désactive
+uniquement la vérification de révocation, non disponible pour ce certificat de développement :
 
 ```powershell
-curl.exe -k https://localhost:8443/health
-curl.exe -k -I http://localhost:8080/health
+curl.exe --ssl-no-revoke https://localhost:8443/api/health
+curl.exe -I http://localhost:8080/
 docker compose ps
 docker compose logs --tail=100 nginx api
 ```
 
 Dans les logs Nginx, `upstream=` indique l'adresse du réplica ayant traité la
-requête; envoyez plusieurs requêtes vers `/health` pour observer leur distribution.
+requête; envoyez plusieurs requêtes vers `/api/health` pour observer leur distribution.
 Le healthcheck de chaque API vérifie `/health`, donc que l'application et son modèle
 sont chargés avant que Compose ne considère le conteneur sain.
+
+L'image API installe uniquement les dépendances d'inférence listées dans
+`requirements-api.txt`; PyTorch et Torchvision viennent de l'index CPU. Les outils
+d'entraînement, notebooks, Grad-CAM et Streamlit restent dans les dépendances complètes
+du projet gérées par `pyproject.toml` et `uv.lock`.
 
 ### Déploiement avec un certificat valide
 
@@ -385,8 +397,8 @@ base :
 ```powershell
 docker compose config
 docker compose exec nginx nginx -t
-curl.exe -k -I http://localhost:8080/health
-curl.exe -k https://localhost:8443/health
+curl.exe -I "http://$($env:NGINX_SERVER_NAME)/"
+curl.exe "https://$($env:NGINX_SERVER_NAME)/api/health"
 ```
 
 Testez également une requête `/predict`, une image trop volumineuse (413), la limite
