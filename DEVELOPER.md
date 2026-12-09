@@ -320,3 +320,76 @@ Variables d'environnement (`.env`) :
 Changer de modèle servi = déplacer l'alias `champion` puis redémarrer l'API.
 Modifier le prétraitement ou le format d'entrée/sortie impose d'incrémenter
 `CONTRACT_VERSION` (`src/serving/pyfunc_models.py`) et de réenregistrer les modèles.
+
+## 6. API derrière Nginx : HTTPS et réplicas
+
+Nginx est le point d'entrée de l'API. Il termine TLS et répartit les requêtes vers
+les conteneurs du service `api` via le DNS Docker. Seule l'API est répliquée; MLflow
+reste une instance unique, notamment parce que son backend actuel est SQLite. Le
+service Streamlit n'est pas routé par Nginx et n'est pas inclus dans les commandes
+ci-dessous. Chaque réplica charge le modèle au démarrage; après une promotion MLflow,
+recréez tous les réplicas pour qu'ils chargent le nouvel alias.
+
+### Développement local
+
+Le certificat auto-signé ci-dessous est uniquement destiné à `localhost`. Il est
+ignoré par Git et ne doit pas servir en production. Sous PowerShell, depuis la racine :
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\nginx\generate-dev-cert.ps1
+docker compose up --build -d mlflow api nginx
+```
+
+L'API est accessible par HTTPS sur `https://localhost:8443`; le port HTTP local
+`8080` redirige vers HTTPS. Le navigateur signalera le certificat auto-signé. Pour
+les contrôles locaux, `curl.exe -k` ignore cette vérification de confiance :
+
+```powershell
+curl.exe -k https://localhost:8443/health
+curl.exe -k -I http://localhost:8080/health
+docker compose ps
+docker compose logs --tail=100 nginx api
+```
+
+Dans les logs Nginx, `upstream=` indique l'adresse du réplica ayant traité la
+requête; envoyez plusieurs requêtes vers `/health` pour observer leur distribution.
+Le healthcheck de chaque API vérifie `/health`, donc que l'application et son modèle
+sont chargés avant que Compose ne considère le conteneur sain.
+
+### Déploiement avec un certificat valide
+
+Placez le certificat complet du domaine dans `nginx/certs/fullchain.pem` et sa clé
+privée dans `nginx/certs/privkey.pem`. Ne commitez jamais ces fichiers. Configurez
+les variables d'environnement avant de démarrer Compose :
+
+```powershell
+$env:NGINX_BIND_ADDRESS = "0.0.0.0"
+$env:NGINX_HTTP_HOST_PORT = "80"
+$env:NGINX_TLS_HOST_PORT = "443"
+$env:NGINX_SERVER_NAME = "api.example.org"
+$env:NGINX_HSTS_MAX_AGE = "31536000"
+docker compose up -d mlflow api nginx
+```
+
+Remplacez `api.example.org` par le nom présent dans le certificat et n'activez HSTS
+qu'une fois HTTPS fonctionnel sur tous les hôtes concernés. Ouvrez uniquement les
+ports nécessaires dans le pare-feu. Si un load balancer de confiance est placé devant
+Nginx, configurez explicitement ses plages IP comme proxies de confiance avant de
+modifier la gestion de l'adresse cliente; ne faites jamais confiance à un
+`X-Forwarded-For` fourni directement par un client.
+
+Avant la mise en service, exécutez les contrôles de configuration et les requêtes de
+base :
+
+```powershell
+docker compose config
+docker compose exec nginx nginx -t
+curl.exe -k -I http://localhost:8080/health
+curl.exe -k https://localhost:8443/health
+```
+
+Testez également une requête `/predict`, une image trop volumineuse (413), la limite
+de débit (429), l'arrêt puis le retour d'un réplica, et la distribution `upstream=`
+dans les logs. Mesurez latence, erreurs, CPU et mémoire avec des images représentatives
+avant de choisir le nombre de réplicas; chaque conteneur charge son propre modèle.
