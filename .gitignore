@@ -194,5 +194,8 @@ mlruns/
 mlartifacts/
 MLproject
 
+# Local TLS certificates (never commit private keys)
+nginx/certs/
+
 # Temp
 ~*
