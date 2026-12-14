@@ -1,85 +1,193 @@
-# Guide d'entraînement et reproduction (Data Science)
+# 🛠️ Guide Développeur & Data Science (Reproduction & MLOps)
 
-Ce guide s'adresse aux développeurs et data scientists souhaitant reproduire l'entraînement de la suite Machine Learning ou modifier les hyperparamètres.
-
----
-
-## 1. Configurations (`config.json`)
-
-Le fichier `config.json` à la racine est l'unique source de vérité pour :
-- **Prétraitement :** Les résolutions de redimensionnement (`image_size`, `model_image_size`).
-- **Feature Extraction :** Paramètres pour LBP (`radius`, `method`) et HOG (`orientations`, `pixels_per_cell`, etc.).
-- **Modèles :** Hyperparamètres d'entraînement pour SVM, Random Forest (`rf`), et XGBoost (`xgb`).
+Ce guide s'adresse aux développeurs et data scientists souhaitant reproduire l'intégralité du pipeline d'entraînement (Machine Learning classique et Deep Learning), modifier les hyperparamètres, gérer le cycle de vie des modèles dans MLflow, ou exploiter l'infrastructure de déploiement Nginx/FastAPI.
 
 ---
 
-## 2. Pipeline de Reproduction (Fast-Forward)
+## Sommaire
 
-Pour exécuter et reproduire l'entraînement des modèles de machine learning classiques, exécutez les commandes suivantes dans l'ordre:
+1. [Environnement de Développement & Prérequis](#1-environnement-de-développement--prérequis)
+2. [Source Unique de Configuration (`config.json`)](#2-source-unique-de-configuration-configjson)
+3. [Gestion des Données & Split Figé (Garantie de non-fuite)](#3-gestion-des-données--split-figé-garantie-de-non-fuite)
+4. [Pipeline de Reproduction : Prétraitement & Descripteurs ML](#4-pipeline-de-reproduction--prétraitement--descripteurs-ml)
+5. [Entraînement des Modèles Machine Learning Classiques](#5-entraînement-des-modèles-machine-learning-classiques)
+6. [Entraînement Deep Learning (Colab & Local) & Évaluation](#6-entraînement-deep-learning-colab--local--évaluation)
+7. [Registre MLflow, Contrat de Service (`pyfunc`) & Promotion](#7-registre-mlflow-contrat-de-service-pyfunc--promotion)
+8. [Déploiement Nginx, TLS & Load Balancing](#8-déploiement-nginx-tls--load-balancing)
+9. [Suivi des Expériences & Registre DagsHub MLflow](#9-suivi-des-expériences--registre-dagshub-mlflow)
+
+---
+
+## 1. Environnement de Développement & Prérequis
+
+### 1.1 Prérequis système
+- **Python 3.12**
+- **uv** (gestionnaire de packages et d'environnements virtuel ultra-rapide) :
+  - Windows : `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+  - Linux / macOS : `curl -LsSf https://astral.sh/uv/install.sh | sh`
+- **Docker Desktop** (pour exécuter la stack complète Nginx, API, MLflow, Streamlit)
+- *(Optionnel)* Carte graphique NVIDIA avec pilotes compatibles CUDA 12.6 pour l'accélération matérielle locale.
+
+### 1.2 Installation de l'environnement complet
+Clonez le dépôt et installez l'ensemble des dépendances (y compris les groupes `dev`, `notebooks` et `test`) :
+
+```bash
+git clone <url-du-depot>
+cd Analysis-of-COVID-19-Chest-X-rays
+
+# Synchronise Python 3.12, le venv et tous les groupes de dépendances
+uv sync --group dev --group test
+
+# Configurer les identifiants DagsHub MLflow
+cp .env.example .env
+# Renseigner MLFLOW_TRACKING_USERNAME et MLFLOW_TRACKING_PASSWORD dans .env
+```
+
+> **PyTorch et GPU / CPU :** Par défaut, `pyproject.toml` référence l'index CUDA 12.6 (`pytorch-cu126`). Sur une machine sans GPU dédié, l'exécution bascule automatiquement sur le processeur (CPU) pour les tests et l'inférence. Pour une installation légère 100% CPU, remplacez `cu126` par `cpu` dans `pyproject.toml` et exécutez `uv lock && uv sync`.
+
+### 1.3 Validation immédiate des tests
+Vérifiez l'intégrité de la suite logicielle (135 tests unitaires et d'intégration) :
+```bash
+uv run --group test pytest
+```
+
+---
+
+## 2. Source Unique de Configuration (`config.json`)
+
+Le fichier `config.json` situé à la racine constitue l'unique source de vérité (*Single Source of Truth*) pour l'ensemble du projet :
+
+```json
+{
+    "image_size": 299,
+    "model_image_size": 224,
+
+    "paths": {
+        "raw_data_dir": "data/raw/COVID-19_Radiography_Dataset"
+    },
+
+    "feature_extraction": {
+        "lbp": {
+            "radius": 3,
+            "method": "uniform"
+        },
+        "hog": {
+            "hog_image_size": [160, 160],
+            "orientations": 9,
+            "pixels_per_cell": [32, 32],
+            "cells_per_block": [2, 2],
+            "block_norm": "L2-Hys"
+        }
+    },
+
+    "registration": {
+        "min_val_f1_macro": 0.75
+    },
+
+    "models": {
+        "seed": 42,
+        "test_size": 0.2,
+        "svm": { "kernel": "rbf", "class_weight": "balanced", "random_state": 42 },
+        "rf": { "n_estimators": 100, "class_weight": "balanced", "random_state": 42 },
+        "xgb": { "n_estimators": 150, "learning_rate": 0.1, "max_depth": 4, "random_state": 42 }
+    }
+}
+```
+
+- **`image_size` & `model_image_size`** : Définissent respectivement la résolution native de prétraitement (299×299) et la résolution d'entrée pour les réseaux convolutifs (224×224).
+- **`feature_extraction`** : Hyperparamètres pour les motifs binaires locaux (LBP) et les histogrammes de gradients orientés (HOG).
+- **`registration.min_val_f1_macro`** : Seuil minimal de F1-macro en validation (0.75) requis pour enregistrer automatiquement un modèle dans MLflow.
+- **`models`** : Graine aléatoire commune (`seed: 42`) et hyperparamètres des algorithmes classiques.
+
+---
+
+## 3. Gestion des Données & Split Figé (Garantie de non-fuite)
+
+### 3.1 Découpage garanti sans fuite (`data/splits.csv`)
+Pour éviter toute fuite de données (*data leakage*) et assurer une comparabilité stricte entre toutes les expériences (ML classique et Deep Learning), le découpage est figé dans le fichier `data/splits.csv` (suivi par DVC via `data/splits.csv.dvc`) :
+- **Train (70 %)** : Apprentissage des paramètres.
+- **Validation (10 %)** : Réglage des hyperparamètres et early stopping.
+- **Test (20 %)** : Évaluation finale non biaisée (strictement identique pour ResNet-50 et le ML).
+
+Tout accès aux données s'effectue exclusivement par la classe `DatasetLoader` (`src/data_loader.py`) :
+- `DatasetLoader.load_split()` pour les modèles Machine Learning.
+- `DatasetLoader.torch_dataset()` pour les tenseurs PyTorch.
+
+> **Garantie d'intégrité :** La méthode `DatasetLoader.fingerprint()` vérifie systématiquement que le fichier local `splits.csv` correspond à l'empreinte MD5 suivie par DVC. Chaque run MLflow enregistre le tag `split_manifest_md5` garantissant la traçabilité.
+
+### 3.2 Configuration DVC (DagsHub S3 Remote)
+Pour télécharger les datasets complets depuis le stockage distant DagsHub :
+
+1. Copier le modèle d'identifiants locaux :
+   - **PowerShell** : `Copy-Item .dvc/config.local.example .dvc/config.local`
+   - **Linux / macOS** : `cp .dvc/config.local.example .dvc/config.local`
+2. Ouvrir `.dvc/config.local` et renseigner votre token DagsHub :
+   ```ini
+   ['remote "dagshub"']
+       access_key_id = <VOTRE_TOKEN_DAGSHUB>
+       secret_access_key = <VOTRE_TOKEN_DAGSHUB>
+   ```
+3. Télécharger les cibles spécifiques selon vos besoins :
+   ```bash
+   # Manifeste des splits (indispensable pour tout entraînement)
+   uv run dvc pull data/splits.csv.dvc
+
+   # Images pré-traitées avec masques (Deep Learning standard)
+   uv run dvc pull data/processed.dvc
+
+   # Images pré-traitées sans masques (ResNet-50 sans masque)
+   uv run dvc pull data/processed_no_mask.dvc
+
+   # Matrices de caractéristiques ML pré-extraites (stats, LBP, HOG)
+   uv run dvc pull data/features.dvc
+   ```
+
+---
+
+## 4. Pipeline de Reproduction : Prétraitement & Descripteurs ML
+
+Pour régénérer les données et les matrices de caractéristiques depuis l'origine :
 
 ### Étape 1 : Prétraitement des images brutes
-Applique le pipeline de masquage, recadrage, ajustement du contraste (CLAHE) et sauvegarde dans `data/processed` :
+Applique le masquage pulmonaire, le recadrage sur la boîte englobante, le redimensionnement et l'égalisation adaptative du contraste (CLAHE) :
 ```bash
-python src/preprocessing.py
+uv run python src/preprocessing.py
+```
+Les images traitées sont sauvegardées dans `data/processed/`. Pour générer la variante sans masquage pulmonaire :
+```bash
+uv run python src/preprocessing.py --no-mask --output-dir data/processed_no_mask
 ```
 
-### Étape 2 : Split figé (`data/splits.csv`)
-Le découpage est défini **uniquement** par `data/splits.csv` (colonnes
-`split,class_name,image_path`, chemins relatifs à `data/processed`), versionné avec DVC :
-train 70 % / validation 10 % / test 20 % (le test set est celui du ResNet-50).
-```bash
-uv run dvc pull data/splits.csv.dvc
-```
-- Tout accès aux données passe par `src.data_loader.DatasetLoader`
-  (`load_split` pour le ML, `torch_dataset` pour le DL). Ne jamais re-splitter ailleurs.
-- `DatasetLoader.fingerprint()` refuse de tourner si `splits.csv` ne correspond pas à
-  `data/splits.csv.dvc` ; chaque run MLflow porte le tag `split_manifest_md5`.
-
-### Étape 3 : Extraction des caractéristiques ML
-Les features sont versionnées avec DVC : `uv run dvc pull data/features.dvc` suffit.
-Pour les recalculer (stats / LBP / HOG, en 299×299 natif, une matrice par split :
-`X_train_*`, `X_validation_*`, `X_test_*`) :
+### Étape 2 : Extraction des descripteurs Machine Learning
+Extrait les caractéristiques statistiques (moyenne, écart-type, percentiles), les motifs de texture LBP et les contours HOG :
 ```bash
 uv run python -m src.feature_extraction_ml
-uv run dvc add data/features
 ```
-`train_ml.py` et `evaluate.py` vérifient que les labels `y_<split>.npy` correspondent
-ligne à ligne au split de `splits.csv`, et refusent sinon. Entraînement sur `train`,
-réglage sur `validation`, score final sur `test`.
+Cette commande produit les matrices `X_train_*`, `X_validation_*`, `X_test_*` ainsi que les vecteurs d'étiquettes correspondants dans `data/features/`.
 
-### Étape 4 : Entraînement des modèles
-Entraînez un modèle spécifique sur les caractéristiques de votre choix :
+---
+
+## 5. Entraînement des Modèles Machine Learning Classiques
+
+### 5.1 Entraînement unitaire par modèle et descripteurs
+Le script `src/train_ml.py` entraîne un algorithme sur une combinaison choisie de descripteurs et l'enregistre dans MLflow si le score `val_f1_macro` dépasse le seuil configuré :
+
 ```bash
-# Random Forest
-python src/train_ml.py --model rf --features stats hog
+# Random Forest sur statistiques et HOG
+uv run python src/train_ml.py --model rf --features stats hog
 
-# Support Vector Machine (SVM)
-python src/train_ml.py --model svm --features stats lbp hog
+# Support Vector Machine (SVM) sur stats, LBP et HOG
+uv run python src/train_ml.py --model svm --features stats lbp hog
 
-# XGBoost
-python src/train_ml.py --model xgb --features stats hog
+# XGBoost sur statistiques et LBP
+uv run python src/train_ml.py --model xgb --features stats lbp
 ```
 
-Chaque run journalise `val_*` (split `validation`) et `test_*` (split `test`). Si
-`val_f1_macro` atteint le seuil (`registration.min_val_f1_macro` dans `config.json`,
-0.75 par défaut, ou `--min-val-f1`), le modèle est enregistré dans MLflow avec son
-extraction de caractéristiques (voir section 5). Une recette déjà enregistrée
-(même modèle, mêmes hyperparamètres, mêmes features, mêmes données) n'est pas dupliquée.
-
-Pour entraîner les modèles sur le jeu pré-traité sans masque, indiquez explicitement
-les deux répertoires. Le serveur MLflow local Docker (`http://127.0.0.1:5000`) est
-utilisé par défaut; `MLFLOW_TRACKING_URI` ou `--tracking-uri` permet de le remplacer.
-Avant le premier entraînement sur ce jeu, récupérez les entrées nécessaires :
-
+### 5.2 Entraînement sur le jeu sans masque pulmonaire
+Pour entraîner les modèles sur des images complètes non masquées (les identifiants MLflow sont automatiquement chargés depuis `.env`) :
 ```powershell
-uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc data/features_no_mask.dvc
-```
-
-Dans PowerShell, les trois modèles peuvent être lancés dans une même expérience avec :
-
-```powershell
-$env:MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
 $features = @("stats", "lbp", "hog")
+
 foreach ($model in @("rf", "svm", "xgb")) {
   uv run python -m src.train_ml --model $model --features $features `
     --features-dir data/features_no_mask `
@@ -88,116 +196,18 @@ foreach ($model in @("rf", "svm", "xgb")) {
 }
 ```
 
-Chaque run inclut les identifiants DVC des données de features et des images
-pré-traitées. Les matrices et labels restent suivis par DVC, pas copiés dans MLflow.
-Pour une étude d'ablation, `src.run_experiments` accepte aussi `--features-dir` et
-`--processed-dir`.
-
-Le service MLflow de `docker-compose.yaml` utilise `mlflow.db` et `mlartifacts/` à
-la racine du dépôt. Ces deux sorties sont suivies par DVC et stockées sur le remote
-DagsHub via `mlflow.db.dvc` et `mlartifacts.dvc`.
-
-### Partager l'historique MLflow avec DVC
-
-La base SQLite et ses artifacts sont partagés comme un snapshot DVC, pas fusionnés.
-Une seule personne publie un état à la fois. Avant toute publication ou récupération,
-arrêter MLflow : ne jamais copier ni versionner `mlflow.db` pendant que le serveur
-écrit dedans. Un pull ne fusionne pas les historiques : selon l'état local, il peut
-remplacer les fichiers suivis ou refuser le checkout. Publier ou sauvegarder d'abord
-tout run local qui doit être conservé.
-
-Pour publier l'état local sur le remote DVC DagsHub, exécutez depuis la racine du dépôt.
-Le contrôle de `$LASTEXITCODE` est important dans PowerShell : n'enchaînez pas vers le
-push si un `dvc add` a échoué.
-
-```powershell
-docker compose stop mlflow
-if ($LASTEXITCODE -ne 0) { throw "Could not stop MLflow." }
-
-try {
-  uv run dvc add --force mlflow.db
-  if ($LASTEXITCODE -ne 0) { throw "Could not snapshot mlflow.db." }
-
-  uv run dvc add --force mlartifacts
-  if ($LASTEXITCODE -ne 0) { throw "Could not snapshot mlartifacts." }
-
-  uv run dvc push mlflow.db.dvc mlartifacts.dvc
-  if ($LASTEXITCODE -ne 0) { throw "DVC push failed; do not share the pointer commit." }
-
-  uv run dvc status -c mlflow.db.dvc mlartifacts.dvc
-  if ($LASTEXITCODE -ne 0) { throw "Could not check the DVC remote state." }
-}
-finally {
-  docker compose up -d mlflow
-}
-```
-
-Vérifiez dans la sortie de `dvc status -c` que les deux cibles sont synchronisées.
-Après un push DVC réussi, partagez les deux pointeurs dans le même commit Git, puis
-publiez ce commit sur la branche partagée :
-
-```powershell
-git add mlflow.db.dvc mlartifacts.dvc
-git commit -m "Update shared MLflow snapshot"
-git push
-```
-
-Pour récupérer le snapshot, commencez par mettre à jour le dépôt Git afin d'obtenir
-le commit contenant ces pointeurs. Vérifiez qu'aucun run local non publié ne doit être
-conservé, puis arrêtez MLflow et tirez uniquement les deux cibles :
-
-```powershell
-docker compose stop mlflow
-if ($LASTEXITCODE -ne 0) { throw "Could not stop MLflow." }
-
-uv run dvc pull mlflow.db.dvc mlartifacts.dvc
-if ($LASTEXITCODE -ne 0) { throw "DVC pull failed; MLflow remains stopped." }
-
-docker compose up -d mlflow
-if ($LASTEXITCODE -ne 0) { throw "Could not start MLflow after the pull." }
-```
-
-Si le pull échoue, laissez MLflow arrêté et corrigez l'erreur avant de le relancer.
-Les identifiants DagsHub restent locaux dans `.dvc/config.local` et ne doivent pas
-être commités. Le fichier modèle est `.dvc/config.local.example`.
-
-### Étape 5 : Exécuter l'étude d'ablation globale
-Pour lancer l'entraînement complet de toutes les combinaisons possibles de caractéristiques et de modèles et les enregistrer dans MLflow :
+### 5.3 Étude d'ablation globale
+Pour exécuter automatiquement toutes les combinaisons possibles de descripteurs (`stats`, `lbp`, `hog`, `stats+lbp`, `stats+hog`, `lbp+hog`, `stats+lbp+hog`) sur l'ensemble des algorithmes :
 ```bash
-python src/run_experiments.py
+uv run python src/run_experiments.py
 ```
 
 ---
 
-## 3. Évaluation des Modèles
+## 6. Entraînement Deep Learning (Colab & Local) & Évaluation
 
-Une fois entraînés, évaluez les performances globales des modèles et générez les matrices de confusion sous `reports/` :
-
-* **Modèle Machine Learning (ex. Random Forest) :**
-  ```bash
-  python src/evaluate.py --type ml --filename rf_stats_hog.joblib --features stats hog
-  ```
-
-* **Modèle Deep Learning (PyTorch ResNet-50) :**
-  ```bash
-  python src/evaluate.py --type deep --filename resnet50_best.pth
-  ```
-
-Les modèles deep sont toujours évalués sur le split `test` du manifeste (aucun repli
-sur un split aléatoire).
-
-* **Modèle Deep Learning Custom CNN (from scratch) :**
-  ```bash
-  uv run python src/evaluate.py --type deep --arch custom_cnn --filename custom_cnn/best_checkpoint.pt
-  ```
-
-
----
-
-## 4. Entraîner un modèle Deep Learning (Colab) sur le split figé
-
-Entraînez sur `train`, faites l'early stopping sur `validation`, n'utilisez jamais `test`.
-Dans Colab, après avoir copié `data/processed` et `data/splits.csv` :
+### 6.1 Entraînement Colab sur le split figé
+Pour entraîner les modèles profonds sur GPU cloud (Google Colab), copiez `data/processed` et `data/splits.csv`, puis appliquez le découpage strict :
 
 ```python
 import hashlib
@@ -219,189 +229,173 @@ def split_dataset(split, transform):
 train_ds = split_dataset("train", train_transforms)
 val_ds = split_dataset("validation", eval_transforms)
 
-# Reproductibilité : même ordre de mélange à chaque run, validation non mélangée.
+# Reproductibilité stricte
 torch.manual_seed(42)
 g = torch.Generator().manual_seed(42)
-dataloader_train = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, generator=g)
-dataloader_val = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False)
+dataloader_train = DataLoader(train_ds, batch_size=32, shuffle=True, generator=g)
+dataloader_val = DataLoader(val_ds, batch_size=32, shuffle=False)
 
-# Vérifie que splits.csv est bien la version commitée dans DVC.
+# Vérification de non-fuite via l'empreinte MD5
 SPLIT_MD5 = hashlib.md5(open("data/splits.csv", "rb").read()).hexdigest()
 ```
 
-Enregistrez la traçabilité dans le checkpoint, à côté de `model_state_dict` :
-`split_manifest_md5`, `classes`, `img_size`, `seed`. `src/register_deep_models.py` refuse
-un checkpoint dont `split_manifest_md5` ne correspond pas au `splits.csv` courant.
+Le checkpoint généré doit inclure `model_state_dict`, `split_manifest_md5`, `classes` et `seed`.
 
-Dans le dépôt : `DatasetLoader().torch_dataset("train", transform)`.
-
----
-
-### Entraînement local et inscription ResNet50 sans masques
-
-Le script `src.train_cnn` reprend les hyperparamètres du notebook ResNet50 et
-entraîne sur les splits figés de `data/splits.csv`, avec les images de
-`data/processed_no_mask`. CUDA est utilisé automatiquement si PyTorch détecte
-un GPU. L'entraînement et l'inscription sont deux étapes séparées :
-
-Pour récupérer les entrées avant l'entraînement :
-
+### 6.2 Entraînement local ResNet-50 sans masques (`src.train_cnn`)
+Pour réentraîner ResNet-50 localement sur les clichés sans masque :
 ```powershell
-uv run dvc pull data/splits.csv.dvc data/processed_no_mask.dvc
-```
-
-```powershell
-$env:MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
-$env:PYTHONIOENCODING = "utf-8"
-
 uv run python -m src.train_cnn `
   --processed-dir data/processed_no_mask `
   --experiment-name XRay_NoMask_ML `
-  --tracking-uri $env:MLFLOW_TRACKING_URI `
   --device auto
+```
 
+### 6.3 Évaluation et rapports de performance (`src/evaluate.py`)
+Pour évaluer un modèle sauvegardé sur le jeu de test figé et générer la matrice de confusion sous `reports/` :
+
+```bash
+# Évaluation d'un modèle Machine Learning
+uv run python src/evaluate.py --type ml --filename rf_stats_hog.joblib --features stats hog
+
+# Évaluation du ResNet-50 champion
+uv run python src/evaluate.py --type deep --filename resnet50_best.pth
+
+# Évaluation du Custom CNN (from scratch)
+uv run python src/evaluate.py --type deep --arch custom_cnn --filename custom_cnn/best_checkpoint.pt
+```
+
+---
+
+## 7. Registre MLflow, Contrat de Service (`pyfunc`) & Promotion
+
+### 7.1 Architecture Pyfunc et Contrat de Service
+Tous les modèles déployables partagent un unique modèle enregistré dans MLflow : **`covid_xray_classifier`**. Chaque version est encapsulée dans un wrapper MLflow *pyfunc* (`src/serving/pyfunc_models.py`) qui prend en charge l'intégralité du pipeline d'inférence :
+$$\text{Octets bruts (PNG/JPG)} \xrightarrow{\text{décodage}} \text{Image N&B} \xrightarrow{\text{normalisation/CLAHE}} \text{Inférence modèle} \xrightarrow{} \text{Probabilités par classe}$$
+
+L'API FastAPI est ainsi **100 % agnostique de l'architecture** (elle ne sait pas si elle sert un SVM ou un ResNet-50).
+
+### 7.2 Inscription des modèles dans MLflow
+Pour inscrire un checkpoint entraîné dans le registre MLflow :
+```powershell
+# Enregistrement des modèles Colab (ResNet-50 et Custom CNN)
+uv run python -m src.register_deep_models
+
+# Enregistrement du modèle ResNet-50 sans masques
 uv run python -m src.register_no_mask_resnet50 `
   --checkpoint models/resnet50/resnet50_no_mask_best.pth `
   --processed-dir data/processed_no_mask `
   --experiment-name XRay_NoMask_ML `
-  --tracking-uri $env:MLFLOW_TRACKING_URI `
   --device auto
 ```
 
-L'inscription vérifie la lignée du checkpoint, teste la parité du modèle
-empaqueté et mesure la chaîne sur les images brutes sans masque. Elle crée une
-version de `covid_xray_classifier` avec l'alias `candidate`; répéter la commande
-pour les mêmes poids et le même split ne crée pas de doublon. L'API utilise
-`@champion` par défaut. Après examen des métriques :
+Avant toute inscription, le script exécute un **contrôle de parité** : il recharge le modèle empaqueté et vérifie qu'il reproduit au bit près les prédictions du split de test. Il journalise ensuite la métrique `serving_test_f1_macro` mesurée sur les images brutes sans masque.
 
-```powershell
-uv run python -m src.promote_model --list
-uv run python -m src.promote_model --version <version>
-```
-
-La promotion déplace manuellement `@champion`; redémarrez ensuite l'API pour
-qu'elle charge cette version.
-
-## 5. Modèles servis : registre MLflow et API
-
-Tous les modèles (DL et ML) sont des versions d'un seul modèle enregistré,
-**`covid_xray_classifier`**. Chaque version est un modèle MLflow *pyfunc*
-(`src/serving/pyfunc_models.py`) qui contient toute la chaîne :
-octets de l'image brute → prétraitement du projet (sans masque pulmonaire) →
-transformation ou extraction de caractéristiques du modèle → modèle →
-une probabilité par classe. L'API ne connaît donc aucune architecture.
-
-Avant d'enregistrer une version, `src/serving/registry.py` :
-* recharge le modèle empaqueté et vérifie qu'il redonne exactement les prédictions
-  de test du run (contrôle de parité) ; sinon rien n'est enregistré ;
-* journalise `serving_test_*` : la chaîne complète sur les images **brutes** du split
-  `test`, sans masque, c'est-à-dire ce que l'API verra réellement ;
-* crée la version avec ses tags de traçabilité (`model_family`, `split_manifest_md5`,
-  `artifact_sha256`, `contract_version`, ...) et l'alias `candidate`.
+### 7.3 Gestion des alias et promotion du Champion (`src.promote_model`)
+La mise en production d'un modèle est une décision explicite et contrôlée :
 
 ```bash
-# Modèles DL entraînés sur Colab (ResNet-50, CNN)
-uv run src/register_deep_models.py
-
-# Lister les versions, puis choisir celle que l'API sert (choix manuel, sur la validation)
+# 1. Lister toutes les versions enregistrées et leurs métriques
 uv run python -m src.promote_model --list
-uv run python -m src.promote_model --version 3
 
-# Lancer l'API (sert covid_xray_classifier@champion par défaut)
-uv run uvicorn src.api.main:app
+# 2. Promouvoir une version au statut @champion
+uv run python -m src.promote_model --version 2
+
+# 3. Assigner l'alias @candidate pour les tests préliminaires
+uv run python -m src.promote_model --version 13 --alias candidate
 ```
 
-Variables d'environnement (`.env`) :
-* `MLFLOW_TRACKING_URI` : serveur MLflow ;
-* `MODEL_URI` (optionnel) : par défaut `models:/covid_xray_classifier@champion` ;
-* `MAX_UPLOAD_MB` (optionnel, 10 par défaut) ;
-* `XRAY_DEVICE` (optionnel) : `cpu` ou `cuda` pour forcer le périphérique d'inférence.
+Après avoir déplacé l'alias `@champion`, redémarrez les conteneurs API pour qu'ils chargent immédiatement la nouvelle version :
+```bash
+docker compose restart api
+```
 
-Changer de modèle servi = déplacer l'alias `champion` puis redémarrer l'API.
-Modifier le prétraitement ou le format d'entrée/sortie impose d'incrémenter
-`CONTRACT_VERSION` (`src/serving/pyfunc_models.py`) et de réenregistrer les modèles.
+---
 
-## 6. API derrière Nginx : HTTPS et réplicas
+## 8. Déploiement Nginx, TLS & Load Balancing
 
-Nginx est le point d'entrée de l'API. Il termine TLS et répartit les requêtes vers
-les conteneurs du service `api` via le DNS Docker. Seule l'API est répliquée; MLflow
-reste une instance unique, notamment parce que son backend actuel est SQLite. La
-nouvelle interface Streamlit est servie par Nginx sur `/`; ses requêtes d'inférence
-passent par un listener interne Nginx pour utiliser le même load balancer. Chaque
-réplica API charge le modèle au démarrage; après une promotion MLflow, recréez les
-réplicas pour qu'ils chargent le nouvel alias.
+### 8.1 Architecture de reverse proxy Nginx
+Dans Docker Compose, Nginx assure :
+- La **terminaison TLS** (HTTPS sécurisé sur le port `8443`).
+- La **redirection automatique** de HTTP (`8080`) vers HTTPS (`8443`).
+- La **protection anti-abus** par limitation de débit (`limit_req_zone` : 5 req/s avec burst de 10 sur `/api/predict`).
+- L'**équilibrage de charge** (*round-robin*) vers les 3 réplicas du service `api`.
+- Le **routage interne** sur le port `8081` pour que Streamlit interroge l'API via le même répartiteur sans sortir du réseau Docker.
 
-### Développement local
-
-Le certificat mkcert est signé par une CA locale installée dans les autorités
-approuvées du profil Windows. Il est ignoré par Git et réservé au développement
-local. Depuis PowerShell à la racine, installez mkcert, puis fermez et rouvrez
-PowerShell avant de générer le certificat :
+### 8.2 Certificat local de développement (mkcert)
+Le script `nginx/generate-dev-cert.ps1` installe une autorité de certification (CA) locale de confiance et émet un certificat pour `localhost` :
 
 ```powershell
 winget install --id FiloSottile.mkcert -e
-# Fermer puis rouvrir PowerShell après l'installation de mkcert.
+# Fermer puis rouvrir le terminal après installation
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 .\nginx\generate-dev-cert.ps1
 docker compose up --build -d
 ```
 
-L'interface est disponible sur `https://localhost:8443`; le port HTTP local `8080`
-redirige vers HTTPS. L'API est accessible sous `/api/` (par exemple `/api/health`);
-le listener `8081` utilisé par Streamlit reste interne au réseau Docker et n'est pas
-publié sur l'hôte. Pour les contrôles locaux avec curl, `--ssl-no-revoke` désactive
-uniquement la vérification de révocation, non disponible pour ce certificat de développement :
+### 8.3 Déploiement en production avec certificat de domaine
+Pour un déploiement public avec un certificat délivré par Let's Encrypt ou votre autorité :
+1. Déposez la chaîne complète dans `nginx/certs/fullchain.pem` et la clé privée dans `nginx/certs/privkey.pem`.
+2. Définissez les variables d'environnement appropriées :
+   ```bash
+   export NGINX_BIND_ADDRESS="0.0.0.0"
+   export NGINX_HTTP_HOST_PORT="80"
+   export NGINX_TLS_HOST_PORT="443"
+   export NGINX_SERVER_NAME="radiologie.mondomaine.org"
+   export NGINX_HSTS_MAX_AGE="31536000"
+   docker compose up -d mlflow api nginx streamlit
+   ```
 
+### 8.4 Commandes d'inspection et surveillance
 ```powershell
-curl.exe --ssl-no-revoke https://localhost:8443/api/health
-curl.exe -I http://localhost:8080/
+# Vérifier l'état de santé des conteneurs
 docker compose ps
-docker compose logs --tail=100 nginx api
+
+# Inspecter la répartition de charge dans les logs Nginx
+docker compose logs --tail=50 -f nginx
+
+# Tester la réponse de l'API à travers Nginx
+curl.exe --ssl-no-revoke https://localhost:8443/api/health
 ```
 
-Dans les logs Nginx, `upstream=` indique l'adresse du réplica ayant traité la
-requête; envoyez plusieurs requêtes vers `/api/health` pour observer leur distribution.
-Le healthcheck de chaque API vérifie `/health`, donc que l'application et son modèle
-sont chargés avant que Compose ne considère le conteneur sain.
+---
 
-L'image API installe uniquement les dépendances d'inférence listées dans
-`requirements-api.txt`; PyTorch et Torchvision viennent de l'index CPU. Les outils
-d'entraînement, notebooks, Grad-CAM et Streamlit restent dans les dépendances complètes
-du projet gérées par `pyproject.toml` et `uv.lock`.
+## 9. Suivi des Expériences & Registre DagsHub MLflow
 
-### Déploiement avec un certificat valide
+Le suivi des entraînements et le registre des modèles sont centralisés sur le serveur **MLflow managé par DagsHub** :
+`https://dagshub.com/edoduc/Analysis-of-COVID-19-Chest-X-rays.mlflow`
 
-Placez le certificat complet du domaine dans `nginx/certs/fullchain.pem` et sa clé
-privée dans `nginx/certs/privkey.pem`. Ne commitez jamais ces fichiers. Configurez
-les variables d'environnement avant de démarrer Compose :
+Cette architecture remplace avantageusement le stockage local SQLite et supprime les problèmes d'écritures concurrentes et de verrous :
+- **Multi-utilisateurs et distribué** : Les collègues, conteneurs Docker et notebooks Colab écrivent directement dans le même serveur sans collision.
+- **Stockage d'artefacts S3 haute disponibilité** : Les poids de modèles et les artefacts d'inférence sont stockés sur le bucket S3 de DagsHub.
+- **Zéro maintenance locale** : Plus besoin de snapshots DVC complexes pour `mlflow.db` ni d'arrêts de conteneurs.
 
-```powershell
-$env:NGINX_BIND_ADDRESS = "0.0.0.0"
-$env:NGINX_HTTP_HOST_PORT = "80"
-$env:NGINX_TLS_HOST_PORT = "443"
-$env:NGINX_SERVER_NAME = "api.example.org"
-$env:NGINX_HSTS_MAX_AGE = "31536000"
-docker compose up -d mlflow api nginx
+### 9.1 Configuration de l'accès (`.env`)
+Renseignez vos identifiants DagsHub dans le fichier `.env` à la racine :
+```env
+MLFLOW_TRACKING_URI=https://dagshub.com/edoduc/Analysis-of-COVID-19-Chest-X-rays.mlflow
+MLFLOW_TRACKING_USERNAME=<votre_nom_utilisateur_dagshub>
+MLFLOW_TRACKING_PASSWORD=<votre_token_dagshub>
 ```
 
-Remplacez `api.example.org` par le nom présent dans le certificat et n'activez HSTS
-qu'une fois HTTPS fonctionnel sur tous les hôtes concernés. Ouvrez uniquement les
-ports nécessaires dans le pare-feu. Si un load balancer de confiance est placé devant
-Nginx, configurez explicitement ses plages IP comme proxies de confiance avant de
-modifier la gestion de l'adresse cliente; ne faites jamais confiance à un
-`X-Forwarded-For` fourni directement par un client.
+Ces variables sont automatiquement chargées par tous les scripts Python (`load_dotenv()`) ainsi que par les services `api` et `streamlit` dans Docker Compose.
 
-Avant la mise en service, exécutez les contrôles de configuration et les requêtes de
-base :
+### 9.2 Utilisation et requêtes
+```bash
+# Lister l'ensemble des modèles et métriques enregistrés sur DagsHub
+uv run python -m src.promote_model --list
 
-```powershell
-docker compose config
-docker compose exec nginx nginx -t
-curl.exe -I "http://$($env:NGINX_SERVER_NAME)/"
-curl.exe "https://$($env:NGINX_SERVER_NAME)/api/health"
+# Promouvoir une version spécifique vers l'alias champion
+uv run python -m src.promote_model --version 31 --alias champion
+
+# Lancer un run d'ablation ML directement tracé sur DagsHub
+uv run python src/run_experiments.py
 ```
 
-Testez également une requête `/predict`, une image trop volumineuse (413), la limite
-de débit (429), l'arrêt puis le retour d'un réplica, et la distribution `upstream=`
-dans les logs. Mesurez latence, erreurs, CPU et mémoire avec des images représentatives
-avant de choisir le nombre de réplicas; chaque conteneur charge son propre modèle.
+### 9.3 Script de migration et synchronisation (`scripts/migrate_to_dagshub.py`)
+Le script `scripts/migrate_to_dagshub.py` a été développé pour transférer l'intégralité de l'historique d'une base SQLite locale vers le serveur distant DagsHub :
+- Migration des 3 expériences actives (`Deep_Model_Registry`, `XRay_Ablation_Study`, `XRay_NoMask_ML`).
+- Migration de l'ensemble des runs (paramètres, métriques avec historique des époques, tags, artefacts).
+- Inscription séquentielle des modèles et de toutes leurs versions (`covid_xray_classifier`, `custom_cnn_xray`, `resnet50_xray`).
+- Attribution des alias (`@champion`, `@candidate`).
+- Idempotence et reprise automatique en cas de coupure réseau.
+

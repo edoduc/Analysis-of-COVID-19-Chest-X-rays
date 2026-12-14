@@ -1,35 +1,13 @@
 services:
-  mlflow:
-    build: .
-    image: covid-xray
-    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --artifacts-destination /mlflow/mlartifacts --allowed-hosts mlflow:*,localhost:*,127.0.0.1:*
-    volumes:
-      - ./mlflow.db:/mlflow/mlflow.db
-      - ./mlartifacts:/mlflow/mlartifacts
-    ports:
-      - "127.0.0.1:5000:5000"
-    networks:
-      - mlflow_backend
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 20s
-
   api:
     build: .
     image: covid-xray
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=172.29.250.10
     environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5000
-    depends_on:
-      mlflow:
-        condition: service_healthy
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
+      MLFLOW_TRACKING_USERNAME: ${MLFLOW_TRACKING_USERNAME}
+      MLFLOW_TRACKING_PASSWORD: ${MLFLOW_TRACKING_PASSWORD}
+      MODEL_URI: ${MODEL_URI:-models:/covid_xray_classifier@champion}
     deploy:
       replicas: 3
     restart: on-failure
@@ -45,7 +23,6 @@ services:
       start_period: 120s
     networks:
       - api_gateway
-      - mlflow_backend
 
   nginx:
     image: nginx:stable-alpine
@@ -79,6 +56,9 @@ services:
     environment:
       XRAY_API_BASE_URL: http://nginx:8081
       XRAY_API_TIMEOUT_SECONDS: "120"
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
+      MLFLOW_TRACKING_USERNAME: ${MLFLOW_TRACKING_USERNAME}
+      MLFLOW_TRACKING_PASSWORD: ${MLFLOW_TRACKING_PASSWORD}
     depends_on:
       api:
         condition: service_healthy
@@ -100,4 +80,3 @@ networks:
     ipam:
       config:
         - subnet: 172.29.250.0/24
-  mlflow_backend:
