@@ -195,7 +195,7 @@ mlartifacts/
 MLproject
 
 # Local TLS certificates (never commit private keys)
-nginx/certs/
+deployments/nginx/certs/
 
 # Temp
 ~*
