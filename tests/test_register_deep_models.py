@@ -184,4 +184,27 @@ def test_main_requires_mlflow_tracking_uri(monkeypatch):
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
 
     with pytest.raises(ValueError, match="MLFLOW_TRACKING_URI is not set"):
-        module.main()
+        module.main([])
+
+
+def test_model_cfg_for_checkpoint_uses_the_folder_as_architecture(tmp_path):
+    ckpt = tmp_path / "resnet50" / "run_42.pt"
+
+    cfg = module.model_cfg_for_checkpoint(ckpt)
+
+    assert cfg["arch"] == "resnet50"
+    assert cfg["name"] == "resnet50_run_42"
+    assert cfg["checkpoint"] == ckpt.resolve()
+    assert cfg["preprocessing"] == "grayscale3+imagenet_norm"
+
+
+def test_model_cfg_for_checkpoint_prefers_an_explicit_architecture(tmp_path):
+    cfg = module.model_cfg_for_checkpoint(tmp_path / "anything" / "w.pt", arch="custom_cnn")
+
+    assert cfg["arch"] == "custom_cnn"
+    assert cfg["preprocessing"] == "grayscale3"
+
+
+def test_model_cfg_for_checkpoint_rejects_an_unknown_architecture(tmp_path):
+    with pytest.raises(ValueError, match="Unknown architecture 'vit'"):
+        module.model_cfg_for_checkpoint(tmp_path / "vit" / "w.pt")

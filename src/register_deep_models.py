@@ -15,11 +15,15 @@ Predictions are cached on disk, so a failure after inference never costs
 another full pass over the test set.
 
 Usage:
-    uv run src/register_deep_models.py
+    uv run src/register_deep_models.py                     # every model in DEEP_MODELS
+    uv run python -m src.register_deep_models --checkpoint models/resnet50/new.pt
+        # one checkpoint; the architecture is its folder name (models/<arch>/...)
+        # unless --arch is given. Exits non-zero if registration fails.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 from pathlib import Path
@@ -68,6 +72,36 @@ DEEP_MODELS: list[dict[str, Any]] = [
         "description": "ResNet50 fine-tuned for COVID-19 Chest X-Ray classification (4 classes).",
     },
 ]
+
+# Architectures build_model() knows, with the preprocessing tag logged for them.
+ARCH_PREPROCESSING: dict[str, str] = {
+    "custom_cnn": "grayscale3",
+    "resnet50": "grayscale3+imagenet_norm",
+    "mobilenet": "grayscale3+imagenet_norm",
+}
+
+
+def model_cfg_for_checkpoint(checkpoint: Path, arch: str | None = None) -> dict[str, Any]:
+    """
+    Registration config for a checkpoint outside DEEP_MODELS. The architecture
+    comes from `arch`, else from the folder the file is in (models/<arch>/x.pt).
+    """
+    checkpoint = Path(checkpoint).resolve()
+    arch = (arch or checkpoint.parent.name).lower()
+    if arch not in ARCH_PREPROCESSING:
+        raise ValueError(
+            f"Unknown architecture '{arch}' for {checkpoint.name}: put it in models/<arch>/ "
+            f"or pass --arch, with <arch> one of {sorted(ARCH_PREPROCESSING)}."
+        )
+    return {
+        "name": f"{arch}_{checkpoint.stem}",
+        "arch": arch,
+        "checkpoint": checkpoint,
+        "state_dict_key": None,  # extract_state_dict finds 'model_state_dict' itself
+        "preprocessing": ARCH_PREPROCESSING[arch],
+        "description": f"{arch} checkpoint for COVID-19 Chest X-Ray classification (4 classes).",
+    }
+
 
 # Keys that may exist in a Colab checkpoint dict (logged as colab_*, NOT as test_*)
 COLAB_METRIC_KEYS = ("val_acc", "val_loss", "val_f1_macro", "train_acc", "train_loss", "epoch")
@@ -251,7 +285,27 @@ def register_model_to_mlflow(
         )
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Register deep learning checkpoints in MLflow.")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Register only this checkpoint (default: every model in DEEP_MODELS).",
+    )
+    parser.add_argument(
+        "--arch",
+        choices=sorted(ARCH_PREPROCESSING),
+        default=None,
+        help="Architecture of --checkpoint (default: the name of its folder).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    single_cfg = model_cfg_for_checkpoint(args.checkpoint, args.arch) if args.checkpoint else None
+
     tracking_uri = os.getenv("MLFLOW_TRACKING_URI")
     if not tracking_uri:
         raise ValueError("MLFLOW_TRACKING_URI is not set. Check your .env file.")
@@ -271,6 +325,12 @@ def main() -> None:
     if client.get_experiment_by_name(EXPERIMENT_NAME) is None:
         client.create_experiment(EXPERIMENT_NAME, artifact_location="mlflow-artifacts:/")
     mlflow.set_experiment(EXPERIMENT_NAME)
+
+    if single_cfg is not None:
+        # One explicit checkpoint: let any failure propagate (non-zero exit).
+        register_model_to_mlflow(single_cfg, client, git_commit, loader, fingerprint)
+        logger.info("Registration script finished.")
+        return
 
     for model_cfg in DEEP_MODELS:
         try:
