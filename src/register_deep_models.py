@@ -116,10 +116,15 @@ def colab_metrics(checkpoint: Any) -> dict[str, float]:
 
 
 def get_predictions(
-    model_cfg: dict[str, Any], ckpt_sha: str, split_md5: str, loader: DatasetLoader
+    model_cfg: dict[str, Any],
+    ckpt_sha: str,
+    split_md5: str,
+    loader: DatasetLoader,
+    split: str = "test",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Run inference on the frozen test split, or reload cached predictions."""
-    cache = CACHE_DIR / f"preds_{model_cfg['name']}_{ckpt_sha[:12]}_{split_md5[:12]}.npz"
+    """Run inference on a split (frozen test split by default), or reload cached predictions."""
+    suffix = "" if split == "test" else f"_{split}"
+    cache = CACHE_DIR / f"preds_{model_cfg['name']}_{ckpt_sha[:12]}_{split_md5[:12]}{suffix}.npz"
     if cache.exists():
         d = np.load(cache)
         logger.info("Loaded cached predictions from %s", cache.name)
@@ -131,6 +136,7 @@ def get_predictions(
         img_size=(IMG_SIZE, IMG_SIZE),
         device_name=INFERENCE_DEVICE,
         loader=loader,
+        split=split,
     )
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     np.savez(cache, y_true=y_true, y_pred=y_pred)
@@ -170,8 +176,10 @@ def register_model_to_mlflow(
     check_checkpoint_lineage(checkpoint, ckpt.name, split_md5)
     logger.info("Registering model: %s", model_name)
 
-    # 1. Predictions on the frozen test split (cached)
+    # 1. Predictions on the frozen test split, and on the validation split that
+    #    promotion compares versions on (both cached)
     y_true, y_pred = get_predictions(model_cfg, ckpt_sha, split_md5, loader)
+    y_val_true, y_val_pred = get_predictions(model_cfg, ckpt_sha, split_md5, loader, split="validation")
 
     lineage_tags = {
         "model_family": model_cfg["arch"],
@@ -205,6 +213,10 @@ def register_model_to_mlflow(
 
         logger.info("Logging evaluation dataset...")
         log_test_dataset(loader, fingerprint)
+
+        val_metrics = compute_metrics(y_val_true, y_val_pred, prefix="val")
+        mlflow.log_metrics(val_metrics)
+        logger.info("Validation metrics: %s", {k: round(v, 4) for k, v in val_metrics.items()})
 
         logger.info("Logging test metrics...")
         metrics = compute_metrics(y_true, y_pred)

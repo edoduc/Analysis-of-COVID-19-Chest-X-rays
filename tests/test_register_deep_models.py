@@ -81,10 +81,23 @@ def test_get_predictions_runs_and_caches_inference(tmp_path, monkeypatch):
         img_size=(module.IMG_SIZE, module.IMG_SIZE),
         device_name=module.INFERENCE_DEVICE,
         loader=loader,
+        split="test",
     )
     cached = np.load(tmp_path / "preds_custom_cnn_xray_123456789abc_abcdef012345.npz")
     np.testing.assert_array_equal(cached["y_true"], y_true)
     np.testing.assert_array_equal(cached["y_pred"], y_pred)
+
+
+def test_get_predictions_caches_validation_separately(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "CACHE_DIR", tmp_path)
+    model_cfg = {"name": "resnet50_xray", "checkpoint": tmp_path / "weights.pt", "arch": "resnet50"}
+    evaluate = Mock(return_value=(np.array([0]), np.array([0]), np.empty((1, 4))))
+    monkeypatch.setattr(module, "evaluate_deep_model", evaluate)
+
+    module.get_predictions(model_cfg, "123456789abcdef", "abcdef0123456789", object(), split="validation")
+
+    assert evaluate.call_args.kwargs["split"] == "validation"
+    assert (tmp_path / "preds_resnet50_xray_123456789abc_abcdef012345_validation.npz").exists()
 
 
 def test_register_model_requires_checkpoint(tmp_path):
@@ -142,9 +155,11 @@ def test_register_model_logs_lineage_and_delegates_packaging(tmp_path, monkeypat
     monkeypatch.setattr(module, "file_sha256", lambda path: "artifact-sha")
     monkeypatch.setattr(module, "find_version", lambda client, tags: None)
     monkeypatch.setattr(module, "read_checkpoint", lambda path: checkpoint_data)
-    monkeypatch.setattr(module, "get_predictions", lambda *args: (predictions, predictions))
+    monkeypatch.setattr(module, "get_predictions", lambda *args, **kwargs: (predictions, predictions))
     monkeypatch.setattr(module, "log_test_dataset", Mock())
-    monkeypatch.setattr(module, "compute_metrics", lambda *args: {"test_accuracy": 1.0})
+    monkeypatch.setattr(
+        module, "compute_metrics", lambda *args, prefix="test": {f"{prefix}_accuracy": 1.0}
+    )
     monkeypatch.setattr(module, "plot_confusion_matrix", Mock())
     register = Mock(return_value="17")
     monkeypatch.setattr(module, "log_and_register", register)
@@ -160,6 +175,7 @@ def test_register_model_logs_lineage_and_delegates_packaging(tmp_path, monkeypat
     logged_metrics = [call.args[0] for call in mlflow_calls["log_metrics"].call_args_list]
     assert {"colab_val_acc": 0.9} in logged_metrics
     assert {"test_accuracy": 1.0} in logged_metrics
+    assert {"val_accuracy": 1.0} in logged_metrics
     assert register.call_args.kwargs["expected_test_pred"] is predictions
     assert register.call_args.kwargs["client"] is client
 

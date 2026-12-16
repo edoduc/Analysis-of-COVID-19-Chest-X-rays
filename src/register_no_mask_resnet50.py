@@ -110,6 +110,17 @@ def register(args: argparse.Namespace) -> str:
         loader=loader,
     )
     test_metrics = compute_metrics(y_true, y_pred, prefix="test")
+    # Promotion compares versions on validation, so score that split too.
+    y_val_true, y_val_pred, _ = evaluate_deep_model(
+        checkpoint_path,
+        arch="resnet50",
+        img_size=(image_size, image_size),
+        batch_size=args.batch_size,
+        device_name=device_name,
+        loader=loader,
+        split="validation",
+    )
+    val_metrics = compute_metrics(y_val_true, y_val_pred, prefix="val")
 
     with mlflow.start_run(run_name=args.run_name):
         mlflow.set_tags(
@@ -134,7 +145,9 @@ def register(args: argparse.Namespace) -> str:
         )
         log_test_dataset(loader, fingerprint)
         mlflow.log_metrics(test_metrics)
+        mlflow.log_metrics(val_metrics)
         logger.info("Frozen test metrics: %s", test_metrics)
+        logger.info("Validation metrics: %s", val_metrics)
 
         version = log_and_register(
             python_model=XrayDeepModel(),

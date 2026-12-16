@@ -89,9 +89,11 @@ def evaluate_deep_model(
     batch_size: int = 32,
     device_name: str | None = None,
     loader: DatasetLoader | None = None,
+    split: str = "test",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Evaluates a PyTorch model on the frozen test split of the manifest.
+    Evaluates a PyTorch model on a split of the manifest: the frozen test split by
+    default, or "validation" to score the model the way promotion compares them.
     There is deliberately no fallback: if the manifest is missing, this fails.
     """
     from torch.utils.data import DataLoader
@@ -112,7 +114,7 @@ def evaluate_deep_model(
     logger.info("Active model compute device: %s", actual_device)
 
     loader = loader or DatasetLoader()
-    eval_dataset = loader.torch_dataset("test", transform=eval_transform_for(arch, img_size))
+    eval_dataset = loader.torch_dataset(split, transform=eval_transform_for(arch, img_size))
 
     val_loader = DataLoader(eval_dataset, batch_size=batch_size, shuffle=False)
 
@@ -120,7 +122,7 @@ def evaluate_deep_model(
     y_pred: list[int] = []
     y_prob: list[np.ndarray] = []
 
-    logger.info("Running inference on %d test samples...", len(eval_dataset))
+    logger.info("Running inference on %d %s samples...", len(eval_dataset), split)
     with torch.no_grad():
         for inputs, targets in val_loader:
             inputs = inputs.to(actual_device)

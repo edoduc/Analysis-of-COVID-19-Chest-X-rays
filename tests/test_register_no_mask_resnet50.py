@@ -74,14 +74,14 @@ def test_register_packages_and_registers_checkpoint(tmp_path, monkeypatch):
     version = module.register(args)
 
     assert version == "31"
-    evaluate.assert_called_once_with(
-        checkpoint_path,
-        arch="resnet50",
-        img_size=(224, 224),
-        batch_size=16,
-        device_name="cpu",
-        loader=loader,
-    )
+    common = dict(arch="resnet50", img_size=(224, 224), batch_size=16, device_name="cpu", loader=loader)
+    assert [c.kwargs.get("split", "test") for c in evaluate.call_args_list] == ["test", "validation"]
+    for call in evaluate.call_args_list:
+        assert call.args == (checkpoint_path,)
+        assert {k: call.kwargs[k] for k in common} == common
+    logged = [c.args[0] for c in module.mlflow.log_metrics.call_args_list]
+    assert any("val_f1_macro" in m for m in logged)
+    assert any("test_f1_macro" in m for m in logged)
     register_kwargs = register_model.call_args.kwargs
     assert register_kwargs["expected_test_pred"] is y_pred
     assert register_kwargs["model_config"]["state_dict_key"] == "model_state_dict"
