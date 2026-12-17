@@ -47,3 +47,8 @@ def test_load_config_json_invalide_leve_une_erreur(tmp_path):
     fichier.write_text("{ ceci n'est pas du json", encoding="utf-8")
     with pytest.raises(json.JSONDecodeError):
         config.load_config(fichier)
+
+def test_data_variant_of_reads_the_folder_name():
+    assert config.data_variant_of("data/features_no_mask") == "no_mask"
+    assert config.data_variant_of("models/custom_cnn/no_mask") == "no_mask"
+    assert config.data_variant_of("data/features") == "masked"

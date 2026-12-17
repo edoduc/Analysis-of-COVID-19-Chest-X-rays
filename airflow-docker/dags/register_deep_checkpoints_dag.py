@@ -4,9 +4,13 @@ Registers each new deep learning checkpoint (*.pt / *.pth under models/) in MLfl
 Triggered by the `deep_model_checkpoints` Asset (change_detector), or manually
 with the `checkpoints` param (paths relative to the repo root).
 The architecture is the checkpoint's folder: models/<arch>/file.pt, with <arch>
-one of custom_cnn, resnet50, mobilenet. Each checkpoint is evaluated on the
-frozen test split and registered with the alias 'candidate'; an already
-registered checkpoint (same weights, same split) is skipped.
+one of custom_cnn, resnet50, mobilenet. A model trained without lung masks goes
+in a no_mask subfolder, models/<arch>/no_mask/file.pt: it is then evaluated on
+data/processed_no_mask and logged to the XRay_NoMask experiment (else
+data/processed and XRay_Masked). Each checkpoint is scored on the test and
+validation splits and registered with the alias 'candidate' by
+src.register_model; an already registered checkpoint (same weights, split,
+variant) is skipped.
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ def register_new_deep_checkpoints():
     # One at a time: each one runs a full CPU inference pass over the test split.
     @task.bash(max_active_tis_per_dag=1)
     def register(checkpoint: str) -> str:
-        return project_cmd("-m", "src.register_deep_models", "--checkpoint", checkpoint)
+        return project_cmd("-m", "src.register_model", "--checkpoint", checkpoint)
 
     register.expand(checkpoint=checkpoints_to_register())
 

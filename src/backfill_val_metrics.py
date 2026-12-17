@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 import mlflow
 import yaml
 
-from src.config import PROJECT_ROOT
+from src.config import MASKED, PROCESSED_DIRS
 from src.data_loader import DatasetLoader
 from src.evaluate import compute_metrics, evaluate_deep_model
 from src.logger import get_logger
@@ -36,10 +36,6 @@ load_dotenv()
 logger = get_logger(__name__)
 
 DEEP_FAMILIES = {"custom_cnn", "resnet50", "mobilenet"}
-PROCESSED_DIRS = {
-    None: PROJECT_ROOT / "data" / "processed",
-    "no_mask": PROJECT_ROOT / "data" / "processed_no_mask",
-}
 # Re-scored test F1 must match the logged one this closely, or nothing is written.
 TEST_F1_TOLERANCE = 1e-3
 
@@ -76,7 +72,7 @@ def backfill_version(client: mlflow.MlflowClient, version: str, split_md5: str, 
         return "skip: not a deep model, or val_f1_macro already logged"
     if v.tags.get("split_manifest_md5") != split_md5:
         return "skip: registered on another split manifest"
-    variant = v.tags.get("data_variant")
+    variant = v.tags.get("data_variant") or MASKED  # old masked versions have no tag
     if variant not in PROCESSED_DIRS:
         return f"skip: unknown data_variant {variant!r}"
 
