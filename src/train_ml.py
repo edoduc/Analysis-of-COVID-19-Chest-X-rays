@@ -20,7 +20,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from xgboost import XGBClassifier
 
-from src.config import DEFAULT_CLASSES, FEATURES_DIR, MODELS_DIR, PROCESSED_DATA_DIR, load_config
+from src.config import DEFAULT_CLASSES, EXPERIMENTS, FEATURES_DIR, MODELS_DIR, PROCESSED_DIRS, data_variant_of, load_config
 from src.data_loader import DatasetLoader, read_dvc_md5
 from src.evaluate import compute_metrics, log_test_dataset
 from src.feature_extraction_ml import assert_features_match
@@ -126,7 +126,7 @@ def predict_labels(pipeline: Pipeline, x: np.ndarray) -> np.ndarray:
 def train(
     model_name: str = "rf",
     features: Sequence[str] = ("stats", "hog"),
-    exp_name: str = "XRay_Classical_ML",
+    exp_name: str | None = None,
     use_scaler: bool = True,
     config_path: Path | str | None = None,
     min_val_f1: float | None = None,
@@ -137,6 +137,7 @@ def train(
     """
     Full training workflow: fit on train, score on validation and test, log the run,
     and register the packaged model if val_f1_macro >= min_val_f1.
+    The run goes to the experiment of the features' data variant unless exp_name is given.
     """
     config = load_config(config_path)
     models_config = config.get("models", {})
@@ -147,7 +148,10 @@ def train(
     models_dir = MODELS_DIR
     models_dir.mkdir(parents=True, exist_ok=True)
     selected_features_dir = Path(features_dir) if features_dir is not None else Path(FEATURES_DIR)
-    selected_processed_dir = Path(processed_dir) if processed_dir is not None else Path(PROCESSED_DATA_DIR)
+    data_variant = data_variant_of(selected_features_dir)
+    # Features of one variant are checked against the images of the same variant.
+    selected_processed_dir = Path(processed_dir) if processed_dir is not None else PROCESSED_DIRS[data_variant]
+    exp_name = exp_name or EXPERIMENTS[data_variant]
 
     # Refuse features with labels that do not match the DVC-committed split manifest.
     loader = DatasetLoader(processed_dir=selected_processed_dir)
@@ -179,6 +183,7 @@ def train(
         mlflow.log_param("features_dataset", selected_features_dir.name)
         mlflow.log_param("processed_dataset", selected_processed_dir.name)
         mlflow.set_tag("features_data_md5", features_data_md5)
+        mlflow.set_tag("data_variant", data_variant)
         log_test_dataset(loader, fingerprint)
 
         spec_config = models_config.get(model_name, {})
@@ -274,6 +279,7 @@ def register_pipeline(
             **key_tags,
             "model_family": model_name,
             "features": ",".join(features),
+            "data_variant": data_variant_of(features_dir),
             "artifact_sha256": file_sha256(pipeline_path),
             **fingerprint,
         },
@@ -305,8 +311,8 @@ def main() -> None:
     parser.add_argument(
         "--exp_name",
         type=str,
-        default="XRay_Classical_ML",
-        help="MLflow experiment name",
+        default=None,
+        help="MLflow experiment (default: XRay_Masked, or XRay_NoMask for *_no_mask features)",
     )
     parser.add_argument(
         "--config",

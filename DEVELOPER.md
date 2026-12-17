@@ -184,15 +184,13 @@ uv run python src/train_ml.py --model xgb --features stats lbp
 ```
 
 ### 5.2 Entraînement sur le jeu sans masque pulmonaire
-Pour entraîner les modèles sur des images complètes non masquées (les identifiants MLflow sont automatiquement chargés depuis `.env`) :
+Pour entraîner les modèles sur des images complètes non masquées (les identifiants MLflow sont automatiquement chargés depuis `.env`). L'expérience MLflow suit le jeu de données : `XRay_Masked` pour `data/features`, `XRay_NoMask` pour `data/features_no_mask` (ML et DL confondus) ; `--exp_name` ne sert qu'à forcer une autre expérience.
 ```powershell
 $features = @("stats", "lbp", "hog")
 
 foreach ($model in @("rf", "svm", "xgb")) {
   uv run python -m src.train_ml --model $model --features $features `
-    --features-dir data/features_no_mask `
-    --processed-dir data/processed_no_mask `
-    --exp_name XRay_NoMask_ML
+    --features-dir data/features_no_mask
 }
 ```
 
@@ -246,7 +244,6 @@ Pour réentraîner ResNet-50 localement sur les clichés sans masque :
 ```powershell
 uv run python -m src.train_cnn `
   --processed-dir data/processed_no_mask `
-  --experiment-name XRay_NoMask_ML `
   --device auto
 ```
 
@@ -275,18 +272,18 @@ $$\text{Octets bruts (PNG/JPG)} \xrightarrow{\text{décodage}} \text{Image N&B} 
 L'API FastAPI est ainsi **100 % agnostique de l'architecture** (elle ne sait pas si elle sert un SVM ou un ResNet-50).
 
 ### 7.2 Inscription des modèles dans MLflow
-Pour inscrire un checkpoint entraîné dans le registre MLflow :
+Un seul script inscrit les checkpoints Deep Learning entraînés hors du dépôt (Colab, `src.train_cnn`, etc.) : `src.register_model`. L'architecture est le nom du dossier, et un sous-dossier `no_mask` indique un modèle entraîné sans masques :
 ```powershell
-# Enregistrement des modèles Colab (ResNet-50 et Custom CNN)
-uv run python -m src.register_deep_models
+# Entraîné sur les images masquées -> évalué sur data/processed, expérience XRay_Masked
+uv run python -m src.register_model --checkpoint models/resnet50/resnet50_best.pth
 
-# Enregistrement du modèle ResNet-50 sans masques
-uv run python -m src.register_no_mask_resnet50 `
-  --checkpoint models/resnet50/resnet50_no_mask_best.pth `
-  --processed-dir data/processed_no_mask `
-  --experiment-name XRay_NoMask_ML `
-  --device auto
+# Entraîné sans masques -> évalué sur data/processed_no_mask, expérience XRay_NoMask
+uv run python -m src.register_model --checkpoint models/custom_cnn/no_mask/best_checkpoint.pt
+
+# Ailleurs : préciser l'architecture et le jeu de données
+uv run python -m src.register_model --checkpoint C:/tmp/w.pt --arch resnet50 --data-variant no_mask
 ```
+Un checkpoint déjà inscrit (mêmes poids, même split, même jeu de données) est ignoré. Dans Airflow, déposer le fichier dans `models/` suffit (DAG `register_new_deep_checkpoints`).
 
 Avant toute inscription, le script exécute un **contrôle de parité** : il recharge le modèle empaqueté et vérifie qu'il reproduit au bit près les prédictions du split de test. Il journalise ensuite la métrique `serving_test_f1_macro` mesurée sur les images brutes sans masque.
 
@@ -393,7 +390,7 @@ uv run python src/run_experiments.py
 
 ### 9.3 Script de migration et synchronisation (`scripts/migrate_to_dagshub.py`)
 Le script `scripts/migrate_to_dagshub.py` a été développé pour transférer l'intégralité de l'historique d'une base SQLite locale vers le serveur distant DagsHub :
-- Migration des 3 expériences actives (`Deep_Model_Registry`, `XRay_Ablation_Study`, `XRay_NoMask_ML`).
+- Migration des 3 expériences alors actives (`Deep_Model_Registry`, `XRay_Ablation_Study`, `XRay_NoMask_ML`), depuis réorganisées en deux expériences `XRay_Masked` et `XRay_NoMask`.
 - Migration de l'ensemble des runs (paramètres, métriques avec historique des époques, tags, artefacts).
 - Inscription séquentielle des modèles et de toutes leurs versions (`covid_xray_classifier`, `custom_cnn_xray`, `resnet50_xray`).
 - Attribution des alias (`@champion`, `@candidate`).

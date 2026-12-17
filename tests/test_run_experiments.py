@@ -110,7 +110,7 @@ def test_main_valeurs_par_defaut(monkeypatch):
 
     assert recu["models"] == ["rf", "svm"]
     assert recu["features"] == ["stats", "lbp", "hog"]
-    assert recu["exp_name"] == "XRay_Ablation_Study"
+    assert recu["exp_name"] is None
     assert recu["features_dir"] is None
     assert recu["processed_dir"] is None
 

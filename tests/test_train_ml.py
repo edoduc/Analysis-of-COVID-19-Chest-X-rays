@@ -275,7 +275,7 @@ def test_main_valeurs_par_defaut(monkeypatch):
 
     assert recu["model_name"] == "rf"
     assert recu["features"] == ["stats", "hog"]
-    assert recu["exp_name"] == "XRay_Classical_ML"
+    assert recu["exp_name"] is None
     assert recu["use_scaler"] is True
     assert recu["config_path"] is None
     assert recu["features_dir"] is None
@@ -316,3 +316,28 @@ def test_main_modele_invalide_quitte(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["train_ml.py", "--model", "inconnu"])
     with pytest.raises(SystemExit):
         module.main()
+
+def test_train_va_dans_l_experience_de_son_jeu_de_donnees(environnement_train, tmp_path):
+    module.train(model_name="rf", features=["stats", "hog"])
+    faux = environnement_train["mlflow"]
+    assert faux.experience == module.EXPERIMENTS["masked"]
+    assert faux.tags["data_variant"] == "masked"
+
+    features_sans_masque = tmp_path / "features_no_mask"
+    for split, count in [("train", 10), ("validation", 6), ("test", 6)]:
+        sauver_features(features_sans_masque, split, ["stats", "hog"], n=count)
+    module.train(model_name="rf", features=["stats", "hog"], features_dir=features_sans_masque)
+    assert faux.experience == module.EXPERIMENTS["no_mask"]
+    assert faux.tags["data_variant"] == "no_mask"
+
+
+def test_train_verifie_les_features_sur_les_images_du_meme_jeu(environnement_train, tmp_path, monkeypatch):
+    features_sans_masque = tmp_path / "features_no_mask"
+    for split, count in [("train", 10), ("validation", 6), ("test", 6)]:
+        sauver_features(features_sans_masque, split, ["stats", "hog"], n=count)
+    vus = []
+    monkeypatch.setattr(module, "assert_features_match", lambda d, loader, s: vus.append(loader.processed_dir))
+
+    module.train(model_name="rf", features=["stats", "hog"], features_dir=features_sans_masque)
+
+    assert vus == [module.PROCESSED_DIRS["no_mask"]]

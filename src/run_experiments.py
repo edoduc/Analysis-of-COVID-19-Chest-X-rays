@@ -32,7 +32,7 @@ def get_all_combinations(feature_list: Sequence[str]) -> list[tuple[str, ...]]:
 def run_ablation_study(
     models: Sequence[str] = ("rf", "svm"),
     features: Sequence[str] = ("stats", "lbp", "hog"),
-    exp_name: str = "XRay_Ablation_Study",
+    exp_name: str | None = None,
     min_val_f1: float | None = None,
     features_dir: Path | str | None = None,
     processed_dir: Path | str | None = None,
@@ -68,9 +68,9 @@ def run_ablation_study(
                 model,
                 "--features",
                 *combo,
-                "--exp_name",
-                exp_name,
             ]
+            if exp_name is not None:
+                cmd += ["--exp_name", exp_name]
             if features_dir is not None:
                 cmd += ["--features-dir", str(features_dir)]
             if processed_dir is not None:
@@ -115,8 +115,8 @@ def main() -> None:
     parser.add_argument(
         "--exp_name",
         type=str,
-        default="XRay_Ablation_Study",
-        help="MLflow experiment name",
+        default=None,
+        help="MLflow experiment (default: the one of the features' data variant, see src/config.py)",
     )
     parser.add_argument(
         "--min-val-f1",

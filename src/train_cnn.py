@@ -19,15 +19,15 @@ from sklearn.metrics import accuracy_score, f1_score
 from torch.utils.data import DataLoader
 from torchvision import models, transforms
 
-from src.config import DEFAULT_CLASSES, PROJECT_ROOT
+from src.config import DEFAULT_CLASSES, EXPERIMENTS, NO_MASK, PROCESSED_DIRS, PROJECT_ROOT
 from src.data_loader import DatasetLoader
 from src.evaluate import compute_metrics, evaluate_deep_model, log_test_dataset
 from src.logger import get_logger
 from src.models.transforms import eval_transform_for
 
-DEFAULT_EXPERIMENT_NAME = "XRay_NoMask_ML"
+DEFAULT_EXPERIMENT_NAME = EXPERIMENTS[NO_MASK]
 DEFAULT_TRACKING_URI = "http://127.0.0.1:5000"
-DEFAULT_PROCESSED_DIR = PROJECT_ROOT / "data" / "processed_no_mask"
+DEFAULT_PROCESSED_DIR = PROCESSED_DIRS[NO_MASK]
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "models" / "resnet50"
 CHECKPOINT_NAME = "resnet50_no_mask_best.pth"
 HISTORY_NAME = "resnet50_no_mask_history.csv"
