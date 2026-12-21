@@ -27,6 +27,20 @@ FEATURES_DIR = DATA_DIR / "features"
 MODELS_DIR = PROJECT_ROOT / "models" / "saved_models"
 REPORTS_DIR = PROJECT_ROOT / "reports"
 
+# Data variants: lung-masked images, or the raw images without mask (what the
+# API receives). Every MLflow run, ML or DL, goes to the experiment of its variant.
+MASKED = "masked"
+NO_MASK = "no_mask"
+DATA_VARIANTS = (MASKED, NO_MASK)
+EXPERIMENTS = {MASKED: "XRay_Masked", NO_MASK: "XRay_NoMask"}
+PROCESSED_DIRS = {MASKED: PROCESSED_DATA_DIR, NO_MASK: DATA_DIR / "processed_no_mask"}
+FEATURES_DIRS = {MASKED: FEATURES_DIR, NO_MASK: DATA_DIR / "features_no_mask"}
+
+
+def data_variant_of(path: Path | str) -> str:
+    """The variant a data or model folder belongs to: 'no_mask' if it is named *no_mask."""
+    return NO_MASK if Path(path).name.lower().endswith(NO_MASK) else MASKED
+
 # Standard Default Dataset Classes
 DEFAULT_CLASSES = [
     "COVID",
